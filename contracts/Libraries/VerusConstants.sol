@@ -19,7 +19,10 @@ library VerusConstants {
     uint64 constant public verusvETHReturnFee = 1000000; //0.01 vETH 8 decimals
     uint64 constant public verusBridgeLaunchFeeShare = 500000000000;
     uint256 constant NOTARY_CLAIM_TX_GAS_COST = 310000; // gas required to run the notary fee claim function.
-    uint256 constant GAS_BASE_COST_FOR_NOTARYS = 1100000; // 2 x submit imports 450k x 2 + base cost of submitimports.25k + 120K
+    // Gas the notaries spend per export outside executePendingImport (which is measured directly), Bridge 2 contracts,
+    // 15 notaries / 8-vote quorum: 2 notarizations (2 x 376,751) + submitImports 1 transfer cold (1,619,828)
+    // + 8 approval votes (8 x 185,900) = 3,860,530, rounded up. See Verusbridgekeeper/gas_usage.md.
+    uint256 constant GAS_BASE_COST_FOR_NOTARYS = 3900000;
     uint256 constant MAX_TIP = 1 gwei; // maximum priority fee added to basefee for reimbursable price calculation
     uint256 constant GAS_BASE_COST_FOR_REFUND_PAYOUTS = 20000; 
     uint32 constant VALID = 1;
