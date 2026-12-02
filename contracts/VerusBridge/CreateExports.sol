@@ -322,11 +322,12 @@ contract CreateExports is VerusStorage {
         require(success);
 
         uint64 fees = abi.decode(retData, (uint64));
-        require(truncatedInterest > fees, "Not enough DAI to pay fees");
+        require(truncatedInterest > uint256(fees) + DAIReimburseAmount, "Not enough DAI to pay fees");
+        truncatedInterest -= DAIReimburseAmount;
 
         // 5. Build the burn-back reserve transfer and queue it as a CCE export.
         (success, retData) = contracts[uint(VerusConstants.ContractType.SubmitImports)].delegatecall(
-            abi.encodeWithSelector(SubmitImports.sendBurnBackToVerus.selector, truncatedInterest, DAI, fees)
+            abi.encodeWithSelector(SubmitImports.sendBurnBackToVerus.selector, truncatedInterest - fees, DAI, fees)
         );
         require(success);
 
