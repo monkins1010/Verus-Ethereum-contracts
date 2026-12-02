@@ -17,6 +17,9 @@ contract VerusSerializer {
     uint8 constant FLAG_MASK = 192; // 11000000
     uint8 constant TYPE_NO_FLAGS_MASK = 0x0f; // destination type without flag or reserved bits
     uint8 constant REFUND_AUX_LENGTH = 22; // type(1) + length(1) + address(20)
+    // Largest fee one imported transfer may carry, in vETH satoshis (10 vETH). A normal fee is well under 0.1 vETH.
+    // 255 transfers at the cap stay far below the uint64 limit of the fee total.
+    uint64 constant MAX_IMPORT_FEE_PER_TRANSFER = 1000000000;
     // version(1) + currencyID(20) + varint_amount(1) + varint_flags(1) + feecurrencyid(20) +
     // varint_fees(1) + desttype(1) + vec_length(1) + destaddress(20) + destcurrencyid(20) = 86
     uint32 constant MIN_TRANSFER_LENGTH = 86;
@@ -48,6 +51,14 @@ contract VerusSerializer {
     uint8 constant COMPRESSED_PK_LENGTH = 33;      // 0x21
     uint8 constant COMPRESSED_PK_PREFIX_EVEN = 0x02;
     uint8 constant COMPRESSED_PK_PREFIX_ODD = 0x03;
+
+    // The Verus chain's native currency (VRSC), the only currency a P2SH refund key can be paid in.
+    // The deploy scripts pass (VETH, BRIDGE, VRSC).
+    address immutable VERUS;
+
+    constructor(address, address, address verus) {
+        VERUS = verus;
+    }
 
     //reset to empty 9-July-26
     function initialize() external {}
@@ -409,7 +420,7 @@ contract VerusSerializer {
         );
     }
 
-    function deserializeTransfers(bytes memory reserveTransfers, uint8 numberOfTransfers) public pure
+    function deserializeTransfers(bytes memory reserveTransfers, uint8 numberOfTransfers) public view
         returns (VerusObjects.PackedSend[] memory transfers, VerusObjects.PackedCurrencyLaunch[] memory launchTxs, uint64 fees)
     {
         transfers = new VerusObjects.PackedSend[](numberOfTransfers);
@@ -445,7 +456,11 @@ contract VerusSerializer {
                 _checkTransferBounds(reserveTransfers, nextOffset, VERUS_ID_LENGTH);
                 nextOffset += VERUS_ID_LENGTH;
                 (temporaryRegister1, nextOffset) = readVarint(reserveTransfers, nextOffset);
-                fees += temporaryRegister1;
+                // A fee outside the range is not counted, rather than reverting: a revert here would stop this import
+                // being queued, and every import after it. The cap also keeps the uint64 total from overflowing.
+                if (temporaryRegister1 <= MAX_IMPORT_FEE_PER_TRANSFER) {
+                    fees += temporaryRegister1;
+                }
 
                 _checkTransferBounds(reserveTransfers, nextOffset, 2);
                 assembly {
@@ -495,7 +510,8 @@ contract VerusSerializer {
 
                 if (destinationType & VerusConstants.FLAG_DEST_AUX == VerusConstants.FLAG_DEST_AUX) {
                     uint176 refundAddress;
-                    (refundAddress, nextOffset) = _readRefundAddresses(reserveTransfers, nextOffset);
+                    (refundAddress, nextOffset) = _readRefundAddresses(reserveTransfers, nextOffset,
+                        transfers[transferIndex].currency == VERUS);
                     transfers[transferIndex].refundAddress = refundAddress;
                 }
 
@@ -537,7 +553,8 @@ contract VerusSerializer {
 
     function _readRefundAddresses(
         bytes memory reserveTransfers,
-        uint256 nextOffset
+        uint256 nextOffset,
+        bool allowP2SH
     ) private pure returns (uint176 refundAddress, uint256 updatedOffset) {
         uint64 temporaryRegister1;
         uint256 currentOffset = nextOffset;
@@ -551,10 +568,12 @@ contract VerusSerializer {
             // skipped rather than reverted, so a malformed aux can't stall the import.
             // The first qualifying entry wins, matching verusd's GetCompatibleAuxDestination. refundAddress
             // includes the non-zero type byte, so it is only zero until an entry has been taken.
+            // A P2SH entry qualifies only for the native currency: claimRefund cannot pay any other currency to
+            // P2SH (verusd pays reserve outputs only to ID/PK/PKH), so for other currencies the next entry is used.
             if (refundAddress == 0 && temporaryRegister1 == REFUND_AUX_LENGTH && uint8(reserveTransfers[currentOffset]) == VERUS_ID_LENGTH) {
                 uint8 auxType = uint8(reserveTransfers[currentOffset - 1]);
                 if (auxType == VerusConstants.DEST_PKH || auxType == VerusConstants.DEST_ID ||
-                    auxType == VerusConstants.DEST_SH || auxType == VerusConstants.DEST_ETH) {
+                    (auxType == VerusConstants.DEST_SH && allowP2SH) || auxType == VerusConstants.DEST_ETH) {
                     assembly {
                         refundAddress := mload(sub(add(add(reserveTransfers, currentOffset), temporaryRegister1), 1))
                     }

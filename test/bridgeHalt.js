@@ -6,7 +6,8 @@
  *   CONTRACTS_PERMANENTLY_HALTED - lifted only by upgrading (initialize()) the PendingImports contract
  *
  * Run:  ganache-cli -d (deterministic accounts), then  truffle test test/bridgeHalt.js --to 2
- * The dev network has 3 notaries (accounts[1..3]): revoked threshold = min(4, 3) = 3, quorum = 2.
+ * The dev network has 3 notaries (accounts[1..3]): revoked threshold = min(4, 3) = 3, quorum = 2,
+ * reject threshold = 2 (4 on sets of 4 or more notaries, checked through MockBridgeHaltThresholds).
  * Notary recovery signatures use the ganache -d private keys of accounts[1..3].
  */
 
@@ -16,10 +17,16 @@ const crypto            = require('crypto');
 const EC                = require('elliptic').ec;
 const VerusDelegator    = artifacts.require('../contracts/Main/Delegator.sol');
 const MockPermanentHalt = artifacts.require('MockPermanentHalt');
+const MockBridgeHaltThresholds = artifacts.require('MockBridgeHaltThresholds');
 const MockSeedImport    = artifacts.require('MockSeedImport');
+const PendingImports    = artifacts.require('PendingImports');
 const verusDelegatorAbi = require('../build/contracts/Delegator.json');
 const pendingImportsAbi = require('../build/contracts/PendingImports.json').abi;
-const { getNotarizerIDS } = require('../migrations/setup.js');
+const { getNotarizerIDS, returnConstructorCurrencies } = require('../migrations/setup.js');
+
+// PendingImports.initialize() runs once per deployed PendingImports, so an "upgrade" that lifts a halt
+// installs a freshly deployed one (re-installing the same address is a no-op).
+const freshPendingImports = async () => (await PendingImports.new(returnConstructorCurrencies(false)[0])).address;
 
 const ec = new EC('secp256k1');
 
@@ -297,11 +304,18 @@ contract('Bridge halt states', async (accounts) => {
             assert.isFalse(await isSet(TEMPORARY_HALTED_KEY));
         });
 
+        it('re-installing the same PendingImports does not lift the halt (initialize() runs once per deployment)', async () => {
+            await DelegatorInst.replacecontract(originalPendingImports, PENDING_IMPORTS_SLOT, { from: accounts[0], gas: 6000000 });
+            assert.equal(await flags(), FLAGS_PERMANENT_HALT);
+            assert.isTrue(await isSet(PERMANENTLY_HALTED_KEY));
+        });
+
         it('upgrading PendingImports (initialize) clears the blocked txid and the halt', async () => {
             await recover(0);
             await recover(1);
             await recover(2);
-            await DelegatorInst.replacecontract(originalPendingImports, PENDING_IMPORTS_SLOT, { from: accounts[0], gas: 6000000 });
+            const upgraded = await freshPendingImports();
+            await DelegatorInst.replacecontract(upgraded, PENDING_IMPORTS_SLOT, { from: accounts[0], gas: 6000000 });
             assert.equal(await flags(), FLAGS_NORMAL);
             assert.isFalse(await isSet(PERMANENTLY_HALTED_KEY));
             assert.isTrue(await isSet(HALT_LIFTED_AT_KEY), 'lifting the permanent halt must record the lift time');
@@ -313,7 +327,7 @@ contract('Bridge halt states', async (accounts) => {
 
         it('re-latches the temporary halt immediately instead of waiting for the next revoke', async () => {
             const originalImports = await DelegatorInst.contracts(IMPORTS_SLOT);
-            const originalPendingImports = await DelegatorInst.contracts(PENDING_IMPORTS_SLOT);
+            const upgradedPendingImports = await freshPendingImports();
             const mock = await MockPermanentHalt.new();
             await DelegatorInst.replacecontract(mock.address, IMPORTS_SLOT, { from: accounts[0], gas: 6000000 });
             await DelegatorInst.replacecontract(originalImports, IMPORTS_SLOT, { from: accounts[0], gas: 6000000 });
@@ -324,12 +338,28 @@ contract('Bridge halt states', async (accounts) => {
 
             const receipt = await web3.eth.sendTransaction({
                 from: accounts[0], to: DelegatorInst.address, gas: 6000000,
-                data: DelegatorInst.contract.methods.replacecontract(originalPendingImports, PENDING_IMPORTS_SLOT).encodeABI(),
+                data: DelegatorInst.contract.methods.replacecontract(upgradedPendingImports, PENDING_IMPORTS_SLOT).encodeABI(),
             });
             assert.ok(findEvent(receipt, 'BridgeTemporarilyHalted'), 'expected BridgeTemporarilyHalted from initialize()');
             assert.isFalse(await isSet(PERMANENTLY_HALTED_KEY));
             assert.isTrue(await isSet(TEMPORARY_HALTED_KEY));
             assert.equal(await flags(), FLAGS_TEMPORARY_HALT);
+        });
+    });
+
+    describe('Reject threshold', () => {
+        it('is 4 valid rejects on sets of 4 or more notaries and 2 on smaller sets', async () => {
+            const t = await MockBridgeHaltThresholds.new();
+            const expected = { 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 8: 4, 15: 4, 32: 4 };
+            for (const [n, want] of Object.entries(expected)) {
+                assert.equal((await t.rejectHaltThreshold(n)).toNumber(), want, `rejectHaltThreshold(${n})`);
+            }
+        });
+
+        it('leaves the approve quorum at a majority', async () => {
+            const t = await MockBridgeHaltThresholds.new();
+            assert.equal((await t.quorum(3)).toNumber(), 2);
+            assert.equal((await t.quorum(15)).toNumber(), 8);
         });
     });
 
@@ -348,12 +378,12 @@ contract('Bridge halt states', async (accounts) => {
         const executeTimedOut = () => send(contractInstance.methods.setVerusData(
             web3.eth.abi.encodeParameter('bytes32', seeded), 'executeTimedOutImport'), NOTARIES[1]);
 
-        it('a real reject quorum rejects the import and enters the permanent halt with its txid', async () => {
+        it('reaching the reject threshold (2 of 3 notaries) rejects the import and enters the permanent halt with its txid', async () => {
             const snap = (await rpc('evm_snapshot')).result;
-            assert.isNull(findEvent(await reject(0), 'BridgePermanentlyHalted'), 'one reject is not a quorum');
+            assert.isNull(findEvent(await reject(0), 'BridgePermanentlyHalted'), 'one reject is below the threshold');
             const receipt = await reject(1);
             const halted = findEvent(receipt, 'BridgePermanentlyHalted');
-            assert.ok(halted, 'expected BridgePermanentlyHalted at quorum');
+            assert.ok(halted, 'expected BridgePermanentlyHalted at the reject threshold');
             assert.equal(halted.blockedTxid, seeded);
             assert.ok(findEvent(receipt, 'PendingImportRejected'));
             assert.equal(await flags(), FLAGS_PERMANENT_HALT);

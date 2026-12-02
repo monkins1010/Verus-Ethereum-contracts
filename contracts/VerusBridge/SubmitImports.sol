@@ -9,6 +9,7 @@ import "../Libraries/VerusConstants.sol";
 import "./Token.sol";
 import "../Storage/StorageMaster.sol";
 import "./CreateExports.sol";
+import "../Libraries/InternalCall.sol";
 
 
 contract SubmitImports is VerusStorage {
@@ -34,14 +35,13 @@ contract SubmitImports is VerusStorage {
     uint32 constant ELVCHOBJ_TXID_OFFSET = 32;
     uint32 constant ELVCHOBJ_NVINS_OFFSET = 45;
     // Minimum byte length of a valid CTransactionHeader elVchObj:
-    // 32 (txHash) + 1 (struct ver) + 4 (nVersion) + 4 (nVersionGroupId) + 4*4 (counts) = 57
+    // 32 (txHash) + 1 (fOverwintered) + 4 (nVersion) + 4 (nVersionGroupId) + 4*4 (counts) = 57
     uint32 constant ELVCHOBJ_MIN_LENGTH = 57;
-    // CTransactionHeader struct version — only version 1 is supported; other values mean
-    // the field layout is unknown and the offsets below would be wrong.
-    uint8 constant HEADER_STRUCT_VERSION = 1;
-    // Offset used to read the struct-version byte: mload(elVchObj+33) puts data[32] in the
+    // fOverwintered must be set; imported Verus transactions are always overwintered.
+    uint8 constant HEADER_FOVERWINTERED_EXPECTED = 1;
+    // Offset used to read the fOverwintered byte: mload(elVchObj+33) puts data[32] in the
     // rightmost (uint8) position of the 32-byte word.
-    uint32 constant ELVCHOBJ_STRUCT_VERSION_OFFSET = 33;
+    uint32 constant ELVCHOBJ_FOVERWINTERED_OFFSET = 33;
     uint32 constant ELVCHOBJ_NVOUTS_OFFSET = 49;
     uint32 constant ELVCHOBJ_NSHIELDEDSPENDS_OFFSET = 53;
     uint32 constant ELVCHOBJ_NSHIELDEDOUTPUTS_OFFSET = 57;
@@ -52,6 +52,7 @@ contract SubmitImports is VerusStorage {
     uint8 constant TYPE_REFUND_BYTES32_LOCATION = 244;
     bytes32 constant SUBMIT_IMPORTS_REENTRANCY_GUARD = "submitimports.reentrancy.lock";
     bytes32 constant PENDING_IMPORT_KEY_PREFIX = keccak256("pending.import");
+    bytes32 constant REFUND_BACKING_TAG = keccak256("refund.backing");   // must match Imports
     enum Currency {VETH, DAI, VERUS, MKR}
 
     // Parsed fields from the CTransactionHeader serialized in components[0].elVchObj.
@@ -67,7 +68,7 @@ contract SubmitImports is VerusStorage {
     // Parse the CTransactionHeader from components[0].elVchObj.
     // Layout (all counts are LE uint32):
     //   bytes  0-31 : txHash
-    //   byte   32   : CTransactionHeader struct version
+    //   byte   32   : fOverwintered
     //   bytes 33-36 : tx nVersion
     //   bytes 37-40 : nVersionGroupId
     //   bytes 41-44 : nVins
@@ -79,11 +80,9 @@ contract SubmitImports is VerusStorage {
         // allocated bytes would silently return zeroes and produce a wrong elHashSize.
         require(elVchObj.length >= ELVCHOBJ_MIN_LENGTH);
 
-        // Validate the CTransactionHeader struct version (byte at data[32]).  Only version 1
-        // is defined; any other value means the field offsets below are invalid.
-        uint8 hdrStructVer;
-        assembly { hdrStructVer := mload(add(elVchObj, ELVCHOBJ_STRUCT_VERSION_OFFSET)) }
-        require(hdrStructVer == HEADER_STRUCT_VERSION);
+        uint8 fOverwintered;
+        assembly { fOverwintered := mload(add(elVchObj, ELVCHOBJ_FOVERWINTERED_OFFSET)) }
+        require(fOverwintered == HEADER_FOVERWINTERED_EXPECTED);
 
         uint32 v;
         bytes32 txHash;
@@ -184,6 +183,7 @@ contract SubmitImports is VerusStorage {
         storageGlobal[SUBMIT_IMPORTS_REENTRANCY_GUARD] = abi.encodePacked(uint8(1));
 
         if (claimableFees[VerusConstants.VDXF_DISABLE_CONTRACT_KEY] & VerusConstants.HALT_SUBMIT_IMPORTS != 0) revert();
+        uint256 previousFlow = InternalCall.enter(claimableFees, InternalCall.SUBMIT_IMPORT);
 
       //  uint256 gasleftStart = gasleft();
         VerusObjects.CReserveTransferImport memory _import = abi.decode(data, (VerusObjects.CReserveTransferImport));
@@ -277,6 +277,7 @@ contract SubmitImports is VerusStorage {
         //     refund(returnBytes);
         // }
 
+        InternalCall.exit(claimableFees, previousFlow);
         delete storageGlobal[SUBMIT_IMPORTS_REENTRANCY_GUARD];
 
         return (0,0);
@@ -382,6 +383,19 @@ contract SubmitImports is VerusStorage {
         delete storageGlobal[SUBMIT_IMPORTS_REENTRANCY_GUARD];
     }
 
+    /// @dev A claimed refund no longer needs custody set aside for it (see Imports._creditRefund). For a currency the
+    ///      bridge holds, the claim must also still be covered by custody: a refund paid on Ethereum is debited from
+    ///      it, and one sent back to Verus is minted there against it. Refunds recorded before the backing count
+    ///      existed are not in it, so the count is reduced only down to zero.
+    function _releaseRefundBacking(address currency, uint256 amount) private {
+        if (currency == VETH || verusToERC20mapping[currency].flags & VerusConstants.MAPPING_ETHEREUM_OWNED != 0) {
+            require(amount <= verusToERC20mapping[currency].tokenIndex);
+            bytes32 backingKey = REFUND_BACKING_TAG ^ bytes32(uint256(uint160(currency)));
+            uint256 outstanding = claimableFees[backingKey];
+            claimableFees[backingKey] = outstanding > amount ? outstanding - amount : 0;
+        }
+    }
+
     function claimRefund(uint176 verusAddress, address currency) external payable returns (uint)
     {
         uint256 refundAmount;
@@ -395,6 +409,8 @@ contract SubmitImports is VerusStorage {
         require(claimableFees[VerusConstants.VDXF_DISABLE_CONTRACT_KEY] & (VerusConstants.HALT_SUBMIT_IMPORTS | VerusConstants.HALT_SEND_TRANSFERS) == 0, "Bridge halted");
         
         delete refunds[refundAddressFormatted][currency];
+        _releaseRefundBacking(currency, refundAmount);
+        uint256 previousFlow = InternalCall.enter(claimableFees, InternalCall.CLAIM_REFUND);
 
         uint8 refundType = uint8(verusAddress >> TYPE_BYTE_LOCATION_IN_UINT176);
 
@@ -408,6 +424,7 @@ contract SubmitImports is VerusStorage {
                 abi.encodeWithSignature("payRefundOnETH(address,address,uint64)", address(uint160(verusAddress)), currency, uint64(refundAmount)));
             require(success, "Refund payout failed");
             delete storageGlobal[SUBMIT_IMPORTS_REENTRANCY_GUARD];
+            InternalCall.exit(claimableFees, previousFlow);
             return 0;
         }
 
@@ -442,6 +459,7 @@ contract SubmitImports is VerusStorage {
         (success, ) = contracts[uint(VerusConstants.ContractType.CreateExport)]
                             .delegatecall(abi.encodeWithSelector(CreateExports.externalCreateExportCallPayable.selector, abi.encode(LPtransfer, false)));
         require(success);
+        InternalCall.exit(claimableFees, previousFlow);
 
         return 0;
   
@@ -484,9 +502,11 @@ contract SubmitImports is VerusStorage {
             claimableFees[publicKeyX] = 0;
             VerusObjects.CReserveTransfer memory LPtransfer;
             LPtransfer = buildReserveTransfer(feeShare, uint176(uint256(publicKeyX)), VETH, VerusConstants.verusvETHTransactionFee, VETH);
+            uint256 previousFlow = InternalCall.enter(claimableFees, InternalCall.SEND_FEES);
             (bool success, ) = contracts[uint(VerusConstants.ContractType.CreateExport)]
                                 .delegatecall(abi.encodeWithSelector(CreateExports.externalCreateExportCallPayable.selector, abi.encode(LPtransfer, false)));
             require(success);
+            InternalCall.exit(claimableFees, previousFlow);
         }
     
     }
