@@ -273,15 +273,16 @@ contract CreateExports is VerusStorage {
         bytes memory retData;
         address crossChainExportAddress = contracts[uint(VerusConstants.ContractType.VerusCrossChainExport)];
 
-        // 1. Fetch current DSR balance and compute gross interest since last burn (18-decimal WEI).
+        // 1. DAI the DSR holds above the DAI custody ledger, i.e. above what Verus can claim (18-decimal WEI).
+        //    VDXF_SYSTEM_DAI_HOLDINGS tracks the same claim in wei and is kept in step below and by exit().
         (success, retData) = crossChainExportAddress.delegatecall(
-            abi.encodeWithSelector(VerusCrossChainExport.daiBalance.selector)
+            abi.encodeWithSelector(VerusCrossChainExport.daiSurplus.selector, DAI)
         );
         require(success);
 
         mapping(bytes32 => uint256) storage daiTotals = claimableFees;
 
-        uint256 grossInterestWei = abi.decode(retData, (uint256)) - daiTotals[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS];
+        uint256 grossInterestWei = abi.decode(retData, (uint256));
 
         // 2. Compute caller reimbursement in DAI SATS: cost of the Verus burn-back tx at current gas,
         //    expressed as a DAI amount using current bridge reserve ratios.

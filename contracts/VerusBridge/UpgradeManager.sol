@@ -5,7 +5,9 @@ pragma abicoder v2;
 import "../Libraries/VerusObjects.sol";
 import "../Libraries/VerusObjectsNotarization.sol";
 import "../Storage/StorageMaster.sol";
+import "../Libraries/BridgeHalt.sol";
 import "./dsrinterface.sol";
+import "./LastImportRecovery.sol";
 
 contract UpgradeManager is VerusStorage {
 
@@ -25,6 +27,43 @@ contract UpgradeManager is VerusStorage {
     // so that initialize() can extend the shared contracts[] array correctly.
     address immutable PENDING_IMPORTS_ADDR;
     address immutable IMPORTS_ADDR;
+    address immutable SELF;
+
+    // keccak256(abi.encodePacked(address[10])) of the contracts the upgrade must have installed in slots 0-9 by the
+    // time this contract's initialize() runs. The upgrade loop deployed on mainnet replaces slots 0..10 in order, so
+    // when it reaches slot 10 (this contract) slots 0-9 are final. Zero disables the check; it is only accepted off
+    // mainnet (local and selective test deploys).
+    bytes32 immutable EXPECTED_SLOTS_HASH;
+
+    uint256 constant ETHEREUM_MAINNET_CHAINID = 1;
+    uint256 constant FIRST_EXTENSION_SLOTS = 10;   // slots 0-9 are checked; slot 10 is this contract
+
+    // ── Custody ledgers set at the mainnet upgrade (review H2) ───────────────────────────────────────────────
+    // verusToERC20mapping[currency].tokenIndex, in Verus 8-decimal units, set to the supply that remains on Verus
+    // after the clean-up: total_currencies_remaining in docs/adjustment-reports-1208-dryrun/postvrsc-report-final.json
+    // (run of 08.12.2026, heights 2549420-4354016). Currency i-addresses are from docs/i_addresses_as_hex.md.
+    // Bridge.vETH (i3f7tSctFkiPpiedY8QR5Tep9p4qDVebDx, 0x0200EbbD...) is not set: it is Verus-owned and minted on
+    // payout, so its tokenIndex is never read or debited.
+    address constant TBTC_IADDRESS    = 0xf87F6d4412dAd7c4452e8293850Df5327f02C308; // iS8TfRPfVpKo5FVfSUzfHBQxo9KuzpnqLU
+    address constant VETH_IADDRESS    = 0x454CB83913D688795E237837d30258d11ea7c752; // i9nwxtKuVYX4MSbeULLiK2ttVi6rUEhh4X
+    address constant DAI_IADDRESS     = 0x8b72F1c2D326d376aDd46698E385Cf624f0CA1dA; // iGBs4DWztRNvNEJBt4mqHszLxfKTNHTkhM
+    address constant MKR_IADDRESS     = 0x65b5AaC6A4aa0Eb656AB6B8812184e7545b6A221; // iCkKJuJScy4Z6NSDK7Mt42ZAB2NEnAE1o4
+    address constant VUSDC_IADDRESS   = 0x1Bd15cDbf0B5B8c9CC361FFBaf6D76cc2CdfD667; // i61cV2uicKSi1rSMQCBNQeSYC3UAi9GVzd
+    address constant VUSDT_IADDRESS   = 0x4558cEf7FB1211e71ea8023AE17227b7B7f4A7fd; // i9oCSqKALwJtcv49xUKS2U2i79h1kX6NEY
+    address constant EURC_IADDRESS    = 0x5E5C332015F474eDb997880464dd55B7026b446D; // iC5TQFrFXSYLQGkiZ8FYmZHFJzaRF5CYgE
+    address constant SCRVUSD_IADDRESS = 0x452f102516dd810B49B1b652E339c7563821415E; // i9nLSK4S1U5sVMq4eJUHR1gbFALz56J9Lj
+
+    uint256 constant TBTC_LEDGER      = 7253013;        //       0.07253013 tBTC
+    // vETH from the report. The ledger is set to this plus the ETH the Delegator holds when the upgrade executes
+    // (see _setCustodyLedgers), so deposits made until then are counted.
+    // Plus the 0.00401014 vETH of fees in pending export e26e270d, burned on Verus at export and paid from this ledger.
+    uint256 constant VETH_LEDGER      = 136434308 + 401014; //   1.36434308 + 0.00401014 vETH
+    uint256 constant DAI_LEDGER       = 66756988868;    //     667.56988868 DAI
+    uint256 constant MKR_LEDGER       = 35969086;       //       0.35969086 MKR
+    uint256 constant VUSDC_LEDGER     = 14956975969;    //     149.56975969 vUSDC
+    uint256 constant VUSDT_LEDGER     = 7859798727;     //      78.59798727 vUSDT
+    uint256 constant EURC_LEDGER      = 3147567412;     //      31.47567412 EURC
+    uint256 constant SCRVUSD_LEDGER   = 9278437026;     //      92.78437026 scrvUSD
 
     // VDXF route keys — must match the constants in PendingImports.sol
     bytes32 constant GET_PENDING_IMPORTS_VDXF_KEY         = keccak256("getPendingImports");
@@ -40,10 +79,26 @@ contract UpgradeManager is VerusStorage {
     bytes32 constant PENDING_IMPORTS_INITIALIZED_PREFIX   = keccak256("PendingImports.initialized");
 
     event contractUpdated(bool);
+    event BridgeTemporarilyHalted();
+    event CustodyLedgerSet(address indexed currency, uint256 previous, uint256 current);
+    event DaiHoldingsSet(uint256 previousWei, uint256 currentWei);
+    event LastImportRestored();
 
-    constructor(address PendingImports, address imports) {
+    /// @param expectedSlots The addresses slots 0-9 must hold when initialize() runs, in slot order, or an empty
+    ///        array to skip the check (refused on Ethereum mainnet). Voters can read them from the constructor
+    ///        arguments, and compare expectedSlotsHash() with the package they vote for.
+    constructor(address PendingImports, address imports, address[] memory expectedSlots) {
+        require(expectedSlots.length == FIRST_EXTENSION_SLOTS ||
+                (expectedSlots.length == 0 && block.chainid != ETHEREUM_MAINNET_CHAINID), "UM: expected slots");
         PENDING_IMPORTS_ADDR = PendingImports;
         IMPORTS_ADDR       = imports;
+        SELF               = address(this);
+        EXPECTED_SLOTS_HASH = expectedSlots.length == 0 ? bytes32(0) : keccak256(abi.encodePacked(expectedSlots));
+    }
+
+    /// @notice Values built into this contract that the upgrade vote does not cover directly (review L4).
+    function upgradeTargets() external view returns (address pendingImports, address imports, bytes32 expectedSlotsHash) {
+        return (PENDING_IMPORTS_ADDR, IMPORTS_ADDR, EXPECTED_SLOTS_HASH);
     }
 
     /// @notice Extends the shared contracts[] array to include PendingImports (slot 11)
@@ -51,12 +106,18 @@ contract UpgradeManager is VerusStorage {
     ///         Called via delegatecall by Delegator.replacecontract() or by
     ///         checkValidContractUpgrade() whenever the UpgradeManager is itself upgraded.
     ///
-    ///         When contracts.length == 11 (first extension): pushes both addresses,
-    ///           registers all VDXF route keys, and records the slot-index keys.
+    ///         When contracts.length == 11 (first extension, i.e. the upgrade from the 11-contract deployment):
+    ///           1. checks that slots 0-9 hold the expected package and that all 13 slots hold code, and reverts
+    ///              otherwise, which reverts the whole upgrade (review H1, L4);
+    ///           2. pushes both addresses, registers all VDXF route keys, and records the slot-index keys;
+    ///           3. rebuilds the halt flags from halt state the new contracts understand (review M2);
+    ///           4. on Ethereum mainnet, sets the custody ledgers to the post-clean-up amounts (review H2) and
+    ///              points the last-import record back at the last real export imported (import halt finding 2).
     ///         When contracts.length == 12: pushes only Imports (slot 12).
     ///         When contracts.length >= 13: no-op — upgrade loop handles replacements.
     function initialize() external {
         if (contracts.length == 11) {
+            _checkUpgradePackage();
             contracts.push(PENDING_IMPORTS_ADDR);
             contracts.push(IMPORTS_ADDR);
             storageGlobal[GET_PENDING_IMPORTS_VDXF_KEY]      = abi.encode(uint256(11));
@@ -71,11 +132,89 @@ contract UpgradeManager is VerusStorage {
             // PendingImports is pushed, not installed through its initialize(): spend that one run here so it
             // can never be triggered later.
             storageGlobal[keccak256(abi.encodePacked(PENDING_IMPORTS_INITIALIZED_PREFIX, PENDING_IMPORTS_ADDR))] = abi.encodePacked(uint8(1));
+
+            // PendingImports.initialize() is skipped above, so the halt flags are rebuilt here instead.
+            _rebuildHaltFlags();
+
+            if (block.chainid == ETHEREUM_MAINNET_CHAINID) {
+                _setCustodyLedgers();
+                if (LastImportRecovery.restore(lastImportInfo)) emit LastImportRestored();
+            }
         } else if (contracts.length == 12) {
             contracts.push(IMPORTS_ADDR);
             storageGlobal[IMPORTS_CONTRACT_INDEX_KEY] = abi.encode(uint256(12));
         }
         // contracts.length >= 13: fully extended; upgrade loop handles replacements.
+    }
+
+    /// @dev Review H1. Vote counting moved from slot 9 to slot 4 and the data between them changed, so a package
+    ///      that replaces only one of them, or leaves out any slot of this release, ends upgrade voting for good.
+    ///      The deployed upgrade loop requires initialize() to succeed, so reverting here aborts the whole upgrade
+    ///      and leaves the 11 deployed contracts in place.
+    function _checkUpgradePackage() private view {
+        require(contracts[uint(VerusConstants.ContractType.UpgradeManager)] == SELF, "UM: not in slot 10");
+
+        address[] memory slots = new address[](FIRST_EXTENSION_SLOTS);
+        for (uint i = 0; i < FIRST_EXTENSION_SLOTS; i++) {
+            slots[i] = contracts[i];
+            require(slots[i].code.length != 0, "UM: slot without code");
+        }
+        if (EXPECTED_SLOTS_HASH != bytes32(0)) {
+            require(keccak256(abi.encodePacked(slots)) == EXPECTED_SLOTS_HASH, "UM: package mismatch");
+        } else {
+            require(block.chainid != ETHEREUM_MAINNET_CHAINID, "UM: package unchecked");
+        }
+        // A call to an address without code succeeds, so a wrong slot 11 or 12 would silently drop imports (L4).
+        require(PENDING_IMPORTS_ADDR.code.length != 0 && IMPORTS_ADDR.code.length != 0, "UM: slot 11/12 without code");
+    }
+
+    /// @dev Review M2. The deployed contracts write the halt flag word directly (notary revocations and
+    ///      haltBridge); the new ones derive it from BridgeHalt state keys, which are empty at the upgrade, and can
+    ///      no longer clear a flag word they did not derive. A halt in force, or a revoked count at the new
+    ///      threshold, is carried over as the temporary halt, which notaries can lift with submitUnhaltVote. The
+    ///      flag word is then rebuilt, which also drops the old HALT_NOTARIZATIONS bit: the new contracts never
+    ///      stop notarizations, because upgrade votes ride in them.
+    function _rebuildHaltFlags() private {
+        uint256 revoked;
+        for (uint i = 0; i < notaries.length; i++) {
+            if (notaryAddressMapping[notaries[i]].state == VerusConstants.NOTARY_REVOKED) {
+                revoked++;
+            }
+        }
+        if (claimableFees[VerusConstants.VDXF_DISABLE_CONTRACT_KEY] != 0 ||
+                (notaries.length > 0 && revoked >= BridgeHalt.revokedHaltThreshold(notaries.length))) {
+            BridgeHalt.enterTemporaryHalt(storageGlobal, claimableFees);
+            emit BridgeTemporarilyHalted();
+        }
+        BridgeHalt.refreshFlags(storageGlobal, claimableFees);
+    }
+
+    /// @dev Review H2. Every currency set here must already be mapped as held in custody on Ethereum
+    ///      (MAPPING_ETHEREUM_OWNED); anything else means a wrong address, and reverts the upgrade.
+    function _setCustodyLedgers() private {
+        _setCustodyLedger(TBTC_IADDRESS,    TBTC_LEDGER);
+        // Runs by delegatecall, so address(this) is the Delegator. Wei to 8-decimal units, rounded down.
+        _setCustodyLedger(VETH_IADDRESS,    VETH_LEDGER + address(this).balance / VerusConstants.SATS_TO_WEI_STD);
+        _setCustodyLedger(DAI_IADDRESS,     DAI_LEDGER);
+        _setCustodyLedger(MKR_IADDRESS,     MKR_LEDGER);
+        _setCustodyLedger(VUSDC_IADDRESS,   VUSDC_LEDGER);
+        _setCustodyLedger(VUSDT_IADDRESS,   VUSDT_LEDGER);
+        _setCustodyLedger(EURC_IADDRESS,    EURC_LEDGER);
+        _setCustodyLedger(SCRVUSD_IADDRESS, SCRVUSD_LEDGER);
+
+        // DAI is held in the DSR. VDXF_SYSTEM_DAI_HOLDINGS is the DAI owed to Verus in wei, and had drifted from the
+        // ledger (22,128.56 DAI against 0.01 before this upgrade). Bring it back in step with the new ledger. The DAI
+        // the DSR holds above it is then surplus, which the next burnFees sends to Bridge.vETH.
+        uint256 previousHoldings = claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS];
+        claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS] = DAI_LEDGER * VerusConstants.SATS_TO_WEI_STD;
+        emit DaiHoldingsSet(previousHoldings, DAI_LEDGER * VerusConstants.SATS_TO_WEI_STD);
+    }
+
+    function _setCustodyLedger(address currency, uint256 amount) private {
+        VerusObjects.mappedToken storage mapping_ = verusToERC20mapping[currency];
+        require(mapping_.flags & VerusConstants.MAPPING_ETHEREUM_OWNED != 0, "UM: ledger currency not in custody");
+        emit CustodyLedgerSet(currency, mapping_.tokenIndex, amount);
+        mapping_.tokenIndex = amount;
     }
 
     function upgradeContracts(bytes calldata data) external payable returns (uint8) {

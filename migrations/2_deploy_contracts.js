@@ -63,9 +63,6 @@ module.exports = async function(deployer, network, accounts) {
     await deployer.deploy(Imports, currencyConstants[0], currencyConstants[2]);
     const ImportsInst = await Imports.deployed();
 
-    await deployer.deploy(UpgradeManager, PendingImportsInst.address, ImportsInst.address);
-    const UpgradeInst = await UpgradeManager.deployed();
-    
     await deployer.deploy(VerusBlake2b);
     await VerusBlake2b.deployed();
     
@@ -103,8 +100,10 @@ module.exports = async function(deployer, network, accounts) {
     
     await deployer.deploy(VerusNotaryTools);
     const VerusNotaryToolsInst = await VerusNotaryTools.deployed();
-    
-    const allContracts = [
+
+    // Slots 0-9 in ContractType order. UpgradeManager.initialize() refuses to run unless the Delegator holds
+    // exactly these, so it is deployed last, with them.
+    const slots0to9 = [
         tokenInst.address,
         serializerInst.address,
         ProofInst.address,
@@ -114,9 +113,13 @@ module.exports = async function(deployer, network, accounts) {
         VerusNotaryToolsInst.address,
         ExportManInst.address,
         SubmitImportsInst.address,
-        notarizationSerializerInst.address,
-        UpgradeInst.address
+        notarizationSerializerInst.address
     ];
+
+    await deployer.deploy(UpgradeManager, PendingImportsInst.address, ImportsInst.address, slots0to9);
+    const UpgradeInst = await UpgradeManager.deployed();
+
+    const allContracts = [...slots0to9, UpgradeInst.address];
 
     const notarizerIDS = getNotarizerIDS(deployer.network)
 

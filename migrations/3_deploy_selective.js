@@ -293,7 +293,27 @@ module.exports = async function(deployer, network, accounts) {
             : process.env.IMPORTS_ADDRESS
                 || (() => { throw new Error("IMPORTS_ADDRESS env var required when not deploying Imports (12) in the same run"); })();
 
-        await deployer.deploy(UpgradeManager, PendingImportsAddr, importsAddr);
+        // Slots 0-9 as they will be when UpgradeManager.initialize() runs: freshly deployed here, else the
+        // Delegator's current contract (DELEGATOR_ADDRESS), else EXPECTED_SLOTS (10 comma-separated addresses).
+        // An empty list skips the package check and is refused by the constructor on Ethereum mainnet.
+        let expectedSlots = [];
+        if (process.env.EXPECTED_SLOTS) {
+            expectedSlots = process.env.EXPECTED_SLOTS.split(",").map(s => s.trim());
+            if (expectedSlots.length !== 10) throw new Error("EXPECTED_SLOTS must list 10 addresses (slots 0-9)");
+        } else if (process.env.DELEGATOR_ADDRESS) {
+            const current = await VerusDelegator.at(process.env.DELEGATOR_ADDRESS);
+            for (let i = 0; i < 10; i++) {
+                expectedSlots.push(deployed[i] ? deployed[i].address : await current.contracts(i));
+            }
+        }
+        for (let i = 0; i < expectedSlots.length; i++) {
+            if (deployed[i] && deployed[i].address.toLowerCase() !== expectedSlots[i].toLowerCase()) {
+                throw new Error(`EXPECTED_SLOTS[${i}] does not match the ${CONTRACT_NAMES[i]} deployed in this run`);
+            }
+        }
+        console.log("  UpgradeManager expected slots 0-9:", expectedSlots.length ? expectedSlots : "(none: check skipped)");
+
+        await deployer.deploy(UpgradeManager, PendingImportsAddr, importsAddr, expectedSlots);
         const inst = await UpgradeManager.deployed();
         deployed[10] = { name: CONTRACT_NAMES[10], address: inst.address };
     }
