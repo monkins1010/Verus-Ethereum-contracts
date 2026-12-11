@@ -40,8 +40,8 @@ contract UpgradeManager is VerusStorage {
 
     // ── Custody ledgers set at the mainnet upgrade (review H2) ───────────────────────────────────────────────
     // verusToERC20mapping[currency].tokenIndex, in Verus 8-decimal units, set to the supply that remains on Verus
-    // after the clean-up: total_currencies_remaining in docs/adjustment-reports-1207-dryrun/postvrsc-report-final.json
-    // (run of 07.12.2026, heights 2549420-4360354). Currency i-addresses are from docs/i_addresses_as_hex.md.
+    // after the clean-up: total_currencies_remaining in docs/adjustment-reports-1208-dryrun/postvrsc-report-final.json
+    // (run of 08.12.2026, heights 2549420-4354016). Currency i-addresses are from docs/i_addresses_as_hex.md.
     // Bridge.vETH (i3f7tSctFkiPpiedY8QR5Tep9p4qDVebDx, 0x0200EbbD...) is not set: it is Verus-owned and minted on
     // payout, so its tokenIndex is never read or debited.
     address constant TBTC_IADDRESS    = 0xf87F6d4412dAd7c4452e8293850Df5327f02C308; // iS8TfRPfVpKo5FVfSUzfHBQxo9KuzpnqLU
@@ -53,10 +53,11 @@ contract UpgradeManager is VerusStorage {
     address constant EURC_IADDRESS    = 0x5E5C332015F474eDb997880464dd55B7026b446D; // iC5TQFrFXSYLQGkiZ8FYmZHFJzaRF5CYgE
     address constant SCRVUSD_IADDRESS = 0x452f102516dd810B49B1b652E339c7563821415E; // i9nLSK4S1U5sVMq4eJUHR1gbFALz56J9Lj
 
-    uint256 constant TBTC_LEDGER      = 7151389;        //       0.07151389 tBTC
+    uint256 constant TBTC_LEDGER      = 7253013;        //       0.07253013 tBTC
     // vETH from the report. The ledger is set to this plus the ETH the Delegator holds when the upgrade executes
     // (see _setCustodyLedgers), so deposits made until then are counted.
-    uint256 constant VETH_LEDGER      = 136430284;      //       1.36430284 vETH
+    // Plus the 0.00401014 vETH of fees in pending export e26e270d, burned on Verus at export and paid from this ledger.
+    uint256 constant VETH_LEDGER      = 136434308 + 401014; //   1.36434308 + 0.00401014 vETH
     uint256 constant DAI_LEDGER       = 66756988868;    //     667.56988868 DAI
     uint256 constant MKR_LEDGER       = 35969086;       //       0.35969086 MKR
     uint256 constant VUSDC_LEDGER     = 14956975969;    //     149.56975969 vUSDC
