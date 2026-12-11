@@ -323,10 +323,10 @@ contract('Audit eaa9a0d1 fixes', async (accounts) => {
 
         const GUARDED = ['processTransactions', 'recordToken', 'queuePendingImport', 'externalCreateExportCallPayable',
             'launchContractTokens', 'executePendingImport', 'payOutImport', 'payRefundOnETH', 'sendCurrencyToETHAddress',
-            'checkExport', 'join', 'exit', 'daiBalance', 'generateCCE', 'externalCreateExportCall'];
+            'checkExport', 'join', 'exit', 'daiSurplus', 'generateCCE', 'externalCreateExportCall'];
         // Calls whose inputs are valid, so they succeed once their flow is active: the guard is what refused them.
         const SUCCEED_WITH_FLOW = ['processTransactions', 'recordToken', 'queuePendingImport', 'externalCreateExportCallPayable',
-            'payOutImport', 'payRefundOnETH', 'sendCurrencyToETHAddress', 'join', 'exit', 'daiBalance'];
+            'payOutImport', 'payRefundOnETH', 'sendCurrencyToETHAddress', 'join', 'exit', 'daiSurplus'];
 
         it('each internal-only function reverts without its flow', async () => {
             for (const name of GUARDED) {
