@@ -747,11 +747,11 @@ contract VerusProof is VerusStorage  {
             bytes32 txRoot = proveComponents(_import);
             if(txRoot == bytes32(0)) revert();
 
-            VerusBlockProof.validate(_import.partialtransactionproof);
+            VerusBlockProof.validate(_import.partialtransactionproof, uint32(heightsAndTXNum));
 
             // Block MMR leaf is the capped tx root hashed again on its own (32 byte input),
             // which can never be produced by a 64 byte node step.
-            txRoot = abi.encodePacked(txRoot).createHash();
+            if (_import.partialtransactionproof.version == 3) txRoot = abi.encodePacked(txRoot).createHash();
 
             bytes32 retStateRoot = checkProof(txRoot, _import.partialtransactionproof.txproof);
             if (retStateRoot == bytes32(0) || retStateRoot != getLastConfirmedVRSCStateRoot()) {

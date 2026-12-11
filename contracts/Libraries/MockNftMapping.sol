@@ -36,7 +36,7 @@ contract MockMapNft is VerusStorage {
 
 /// @dev TEST ONLY. Exposes VerusBlockProof.validate. Never deploy to production.
 contract MockBlockProofHarness {
-    function validate(VerusObjects.CPtransactionproof memory p) external pure {
-        VerusBlockProof.validate(p);
+    function validate(VerusObjects.CPtransactionproof memory p, uint32 exportStart) external pure {
+        VerusBlockProof.validate(p, exportStart);
     }
 }

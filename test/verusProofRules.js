@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 /**
  * verusProofRules.js
  *
@@ -133,9 +135,32 @@ contract('H4: export output follows the daemon rules', async () => {
     });
 });
 
+// Reads the version, type and block-level branches of a daemon CPartialTransactionProof; components are not needed here.
+function readChainProof(hex) {
+    const b = Buffer.from(hex, 'hex');
+    let o = 0;
+    const u8 = () => b[o++];
+    const varint = () => { let n = 0; for (;;) { const c = u8(); n = n * 128 + (c & 0x7f); if (!(c & 0x80)) return n; n++; } };
+    const compact = () => { const c = u8(); if (c < 0xfd) return c; const n = b.readUInt16LE(o); o += 2; return n; };
+    const version = u8(), typeC = u8();
+    const count = b.readUInt32LE(o); o += 4;
+    const txproof = [];
+    for (let i = 0; i < count; i++) {
+        const branchType = u8(), base = u8();
+        const nIndex = varint(), nSize = varint();
+        const branch = [];
+        for (let n = compact(); n > 0; n--, o += 32) branch.push('0x' + b.slice(o, o + 32).toString('hex'));
+        txproof.push({ branchType, proofSequence: { CMerkleBranchBase: base, nIndex, nSize, extraHashes: base === 3 ? 1 : 0, branch } });
+    }
+    return { version, typeC, txproof, components: [] };
+}
+
 contract('H4: block proof follows the daemon rules', async () => {
     let harness;
     let powerLen;
+    const PENDING_START = 4162638;   // the last export mined before solution version 9
+    const NEXT_START = 4162848;
+    const at = (p, start = NEXT_START) => [p, start];
     const H = (b) => '0x' + b.repeat(32);
     const branch = (n, b = 'ab') => Array.from({ length: n }, () => H(b));
     const proof = (over = {}) => {
@@ -159,30 +184,41 @@ contract('H4: block proof follows the daemon rules', async () => {
     });
 
     it('control: a chain proof shaped as the daemon builds it is accepted', async () => {
-        await harness.validate(proof());
+        await harness.validate(...at(proof()));
     });
 
-    it('the proof version must be the double-capped one every block now carries', async () => {
-        await expectRevert(harness.validate(proof({ edit: p => { p.version = 2; } })), 'version 2');
-        await expectRevert(harness.validate(proof({ edit: p => { p.version = 4; } })), 'version 4');
+    it('version 3 is required, except version 2 for the last export mined before solution version 9', async () => {
+        const v2 = () => proof({ edit: p => { p.version = 2; } });
+        await harness.validate(proof(), PENDING_START);
+        await harness.validate(v2(), PENDING_START);
+        await expectRevert(harness.validate(v2(), NEXT_START), 'version 2 after the pending export');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.version = 4; } }))), 'version 4');
+    });
+
+    it('the real proof of pending export e26e270d (block 4162849, version 2) passes only as that export', async () => {
+        const real = readChainProof(fs.readFileSync(path.join(__dirname, 'fixtures/export_e26e270d_proof.hex'), 'utf8').trim());
+        assert.equal(real.version, 2);
+        assert.equal(real.txproof[2].proofSequence.nIndex, 4162849);
+        await harness.validate(real, PENDING_START);
+        await expectRevert(harness.validate(real, NEXT_START), 'version 2 for a later export');
     });
 
     it('the proof type must be PBaaS and carry exactly three branches', async () => {
-        await expectRevert(harness.validate(proof({ edit: p => { p.typeC = 3; } })), 'ETH type');
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof.pop(); } })), 'two branches');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.typeC = 3; } }))), 'ETH type');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof.pop(); } }))), 'two branches');
     });
 
     it('each branch has the daemon type, and extra hashes follow the type, not the prover', async () => {
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[2].branchType = 2; } })), 'power branch typed as node');
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[1].branchType = 3; } })), 'bridge typed as power');
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[0].branchType = 4; } })), 'tx branch typed ETH');
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[2].proofSequence.extraHashes = 0; } })), 'power without extra');
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[0].proofSequence.extraHashes = 1; } })), 'node with extra');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[2].branchType = 2; } }))), 'power branch typed as node');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[1].branchType = 3; } }))), 'bridge typed as power');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[0].branchType = 4; } }))), 'tx branch typed ETH');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[2].proofSequence.extraHashes = 0; } }))), 'power without extra');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[0].proofSequence.extraHashes = 1; } }))), 'node with extra');
     });
 
     it('the bridge and power branches have the expected length', async () => {
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[1].proofSequence.branch.push(H('cd')); } })), 'long bridge');
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[2].proofSequence.branch.pop(); } })), 'short power branch');
-        await expectRevert(harness.validate(proof({ edit: p => { p.txproof[2].proofSequence.nIndex = 150; } })), 'index outside the view');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[1].proofSequence.branch.push(H('cd')); } }))), 'long bridge');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[2].proofSequence.branch.pop(); } }))), 'short power branch');
+        await expectRevert(harness.validate(...at(proof({ edit: p => { p.txproof[2].proofSequence.nIndex = 150; } }))), 'index outside the view');
     });
 });
