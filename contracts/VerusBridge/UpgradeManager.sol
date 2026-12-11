@@ -7,6 +7,7 @@ import "../Libraries/VerusObjectsNotarization.sol";
 import "../Storage/StorageMaster.sol";
 import "../Libraries/BridgeHalt.sol";
 import "./dsrinterface.sol";
+import "./LastImportRecovery.sol";
 
 contract UpgradeManager is VerusStorage {
 
@@ -80,6 +81,7 @@ contract UpgradeManager is VerusStorage {
     event BridgeTemporarilyHalted();
     event CustodyLedgerSet(address indexed currency, uint256 previous, uint256 current);
     event DaiHoldingsSet(uint256 previousWei, uint256 currentWei);
+    event LastImportRestored();
 
     /// @param expectedSlots The addresses slots 0-9 must hold when initialize() runs, in slot order, or an empty
     ///        array to skip the check (refused on Ethereum mainnet). Voters can read them from the constructor
@@ -108,7 +110,8 @@ contract UpgradeManager is VerusStorage {
     ///              otherwise, which reverts the whole upgrade (review H1, L4);
     ///           2. pushes both addresses, registers all VDXF route keys, and records the slot-index keys;
     ///           3. rebuilds the halt flags from halt state the new contracts understand (review M2);
-    ///           4. on Ethereum mainnet, sets the custody ledgers to the post-clean-up amounts (review H2).
+    ///           4. on Ethereum mainnet, sets the custody ledgers to the post-clean-up amounts (review H2) and
+    ///              points the last-import record back at the last real export imported (import halt finding 2).
     ///         When contracts.length == 12: pushes only Imports (slot 12).
     ///         When contracts.length >= 13: no-op — upgrade loop handles replacements.
     function initialize() external {
@@ -134,6 +137,7 @@ contract UpgradeManager is VerusStorage {
 
             if (block.chainid == ETHEREUM_MAINNET_CHAINID) {
                 _setCustodyLedgers();
+                if (LastImportRecovery.restore(lastImportInfo)) emit LastImportRestored();
             }
         } else if (contracts.length == 12) {
             contracts.push(IMPORTS_ADDR);
