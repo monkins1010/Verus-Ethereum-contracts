@@ -9,6 +9,7 @@ import {VerusSerializer} from "../VerusBridge/VerusSerializer.sol";
 import "../Libraries/VerusObjectsCommon.sol";
 import "../VerusNotarizer/VerusNotarizer.sol";
 import "./VerusMMR.sol";
+import "./VerusBlockProof.sol";
 import "../Storage/StorageMaster.sol";
 
 contract VerusProof is VerusStorage  {
@@ -37,8 +38,6 @@ contract VerusProof is VerusStorage  {
     // is present and substituted for all equivalent values (currently (32 + 8))
     uint8 constant CCE_EVAL_EXPORT = 0xc;
     uint8 constant BRANCH_MMRBLAKE_NODE = 2;      // CMerkleBranchBase::BRANCH_MMRBLAKE_NODE
-    uint8 constant VERSION_TXHASH_CAP = 2;         // only proofs with version >= this are accepted
-    uint8 constant VERSION_TXHASH_DOUBLE_CAP = 3;  // block MMR leaf is H(H(txRoot || count)): extra single-input hash
     uint8 constant TX_PREVOUTSEQ = 2;              // CTransactionHeader::TX_PREVOUTSEQ
     uint8 constant TX_SIGNATURE_TYPE = 3;          // CTransactionHeader::TX_SIGNATURE
     uint8 constant CCOPTPARAMS_VERSION = 3;
@@ -61,7 +60,6 @@ contract VerusProof is VerusStorage  {
     uint8 constant FLAG_LAUNCHCOMPLETEMARKER = 0x20;
     uint8 constant AUX_DEST_ETH_VEC_LENGTH = 22;
     uint8 constant TX_HEADER = 1;
-    uint8 constant NUM_TX_PROOFS = 3;
     uint32 constant MAX_SCRIPT_SIZE = 10000;
     // Minimum byte length of a CCE blob (from dOff) required by _readCCEFields:
     // nVersion(2)+flags(2)+sourceSystemID(20)+hashRT(32)+destSys(20)+destCur(20)
@@ -80,7 +78,7 @@ contract VerusProof is VerusStorage  {
         return hashInProgress;
     }
 
-    function checkBranch(bytes32 _hashToCheck,VerusObjects.CMerkleBranch memory _branch) public view returns(bytes32){
+    function checkBranch(bytes32 _hashToCheck,VerusObjects.CMerkleBranch memory _branch) private view returns(bytes32){
         
         require(_branch.branch.length > 0,"Branch must be longer than 0");
         uint branchLength = _branch.branch.length;
@@ -94,7 +92,7 @@ contract VerusProof is VerusStorage  {
         
         for (uint i = 0;i < branchLength; i++) {
             if(hashIndex & 1 > 0){
-                require(_branch.branch[i] != _hashToCheck,"Value can be equal to node but never on the right");
+                require(_branch.branch[i] != _hashToCheck,"Right node equals hash");
                 //join the two arrays and pass to blake2b
                 joined = abi.encodePacked(_branch.branch[i],hashInProgress);
             } else {
@@ -175,8 +173,8 @@ contract VerusProof is VerusStorage  {
             }
             // Mirrors IsPayToCryptoCondition: 0 < scriptLen ≤ MAX_SCRIPT_SIZE.
             if (scriptLen == 0 || scriptLen > MAX_SCRIPT_SIZE) return (0, false);
-            // Full script must fit within firstObj.
-            if (firstObj.length < nextOffset + scriptLen - 1) return (0, false);
+            // Script must end exactly at the end of firstObj.
+            if (firstObj.length != nextOffset + scriptLen - 1) return (0, false);
         }
         uint8 op;
 
@@ -215,36 +213,42 @@ contract VerusProof is VerusStorage  {
             } else {
                 return (0, false);
             }
-            require(firstObj.length >= nextOffset + COptCCParamsMainLength, "Script too short for PUSHDATA2");
+            // the params push is followed only by the closing OP_DROP
+            if (firstObj.length != nextOffset + COptCCParamsMainLength) return (0, false);
         }
         // nextOffset now points to the first byte of the secondary COptCCParams body.
 
         // Step 5: {version, evalCode, m, n} — a direct push of ≥4 bytes.
         {
-            uint8 version; 
+            uint8 version;
             uint8 evalCode;
+            uint8 m;
             uint8 nKeys;
             assembly { op := mload(add(firstObj, nextOffset)) }
             nextOffset++;
             if (op != 0x04 ) return (0, false);
-            
-            // nextOffset-1 = version, nextOffset = evalCode, nextOffset+1 = m, nextOffset+2 = n
+
             assembly {
                 version  := mload(add(firstObj, nextOffset))
                 evalCode := mload(add(firstObj, add(nextOffset, 1)))
-                // skip m keys
+                m        := mload(add(firstObj, add(nextOffset, 2)))
                 nKeys    := mload(add(firstObj, add(nextOffset, 3)))
             }
-            if (evalCode != CCE_EVAL_EXPORT || version < CCOPTPARAMS_VERSION) return (0, false);
+            if (evalCode != CCE_EVAL_EXPORT || version != CCOPTPARAMS_VERSION || m > nKeys) return (0, false);
             if (nKeys != 1) return (0, false); // sanity cap
             nextOffset += uint32(op); // skip all header data bytes
 
-            // Step 6: skip n key pushes (each a direct push, opcode 0x01-0x4b).
-            // Key types (PKH/ID/SH/PK) are always ≤75 bytes, so PUSHDATA1/2 is unexpected.
-
-            assembly { op := mload(add(firstObj, nextOffset)) }
+            // Step 6: one key, in a form COptCCParams accepts (20, 33 with a 02/03 prefix, 21 or 34 with a type byte).
+            uint8 k0;
+            assembly {
+                op := mload(add(firstObj, nextOffset))
+                k0 := mload(add(firstObj, add(nextOffset, 1)))
+            }
             nextOffset++;
-            if (op < 0x01 || op > 0x4b) return (0, false);
+            if (!(op == 20 ||
+                  (op == 33 && (k0 == 2 || k0 == 3)) ||
+                  (op == 21 && k0 >= 2 && k0 <= 5) ||
+                  (op == 34 && k0 == 1))) return (0, false);
             nextOffset += uint32(op);
 
         }
@@ -253,12 +257,14 @@ contract VerusProof is VerusStorage  {
         // dOff = assembly-offset of first CCE byte (CCE.nVersion[0]).
         uint32 dOff;
         {
+            uint32 cceLen;
             uint8 lenLo;
             assembly { op := mload(add(firstObj, nextOffset)) }
             nextOffset++;
             if (op == SCRIPT_OP_PUSHDATA1) {
                 assembly { lenLo := mload(add(firstObj, nextOffset)) }
                 if (lenLo <= 75) return (0, false); // non-canonical
+                cceLen = lenLo;
                 nextOffset += 1;
             } else if (op == SCRIPT_OP_PUSHDATA2) {
                 uint8 lenHi;
@@ -266,12 +272,15 @@ contract VerusProof is VerusStorage  {
                     lenLo := mload(add(firstObj, nextOffset))
                     lenHi := mload(add(firstObj, add(nextOffset, 1)))
                 }
-                if (uint32(lenLo) | (uint32(lenHi) << 8) <= 255) return (0, false); // non-canonical
+                cceLen = uint32(lenLo) | (uint32(lenHi) << 8);
+                if (cceLen <= 255) return (0, false); // non-canonical
                 nextOffset += 2;
             } else {
                 return (0, false);
             }
-            dOff = nextOffset;            
+            dOff = nextOffset;
+            // the export is the params' last push
+            if (firstObj.length != dOff + cceLen) return (0, false);
         }
         // check there is enough data left in the script for the CCE fields
         require(firstObj.length >= dOff + CCE_FIELDS_LENGTH, "Script too short for CCE fields");
@@ -300,7 +309,7 @@ contract VerusProof is VerusStorage  {
         // uint16 mload at (nextOffset-2) reads the last 2 bytes = data[nextOffset-4..nextOffset-3].
         uint16 cceNVersion;
         assembly { cceNVersion := mload(add(firstObj, sub(nextOffset, 2))) }
-        require(serializeUint16(cceNVersion) >= CCE_NVERSION_1, "CCE nVersion must be 1");
+        require(serializeUint16(cceNVersion) == CCE_NVERSION_1, "CCE nVersion must be 1");
 
         // Only FLAG_POSTLAUNCH (0x0080) must be set; accept FLAG_UNUSED  0x20
    
@@ -350,10 +359,13 @@ contract VerusProof is VerusStorage  {
         // After += 8, the rightmost 4 bytes of mload = numInputs bytes in memory order.
         // serializeUint32 byte-reverses to obtain the correct integer value.
         uint32 numInputsRaw;
+        uint32 firstInputRaw;
         assembly {
+            firstInputRaw := mload(add(firstObj, add(nextOffset, 4)))
             nextOffset  := add(nextOffset, 8)
             numInputsRaw := mload(add(firstObj, nextOffset))
         }
+        require(int32(serializeUint32(firstInputRaw)) >= -1);
         cce.numInputs = serializeUint32(numInputsRaw);
 
         // VARINT(sourceHeightStart) then VARINT(sourceHeightEnd)
@@ -364,7 +376,9 @@ contract VerusProof is VerusStorage  {
         (endH, nextOffset)    = readVarint(firstObj, nextOffset);
         cce.sourceHeightEnd   = endH;
 
-        require(firstObj[firstObj.length - 1] == 0x75, "Script must end with OP_DROP (0x75)");
+        // totalFees, totalAmounts, totalBurned and reserveTransfers (at least a byte each) must still fit in the export
+        require(nextOffset + 4 < firstObj.length);
+        require(firstObj[firstObj.length - 1] == 0x75, "Script must end with OP_DROP");
     }
 
     function checkExportAndTransfers(VerusObjects.CReserveTransferImport memory _import, bytes32 hashedTransfers) public view returns (uint128, uint176, uint176, uint176) {
@@ -399,7 +413,7 @@ contract VerusProof is VerusStorage  {
 
             // Every import must prove at least one input that spends from the last CCE tx.
             require(foundInput, "No TX input component found");
-            require(inputMatchesLastCCE, "Input does not spend from last CCE tx");
+            require(inputMatchesLastCCE, "Input not from last CCE tx");
 
             bytes memory firstObj = _import.partialtransactionproof.components[i].elVchObj;
             uint32 nIndex = _import.partialtransactionproof.components[i].elProof[0].proofSequence.nIndex;
@@ -577,11 +591,6 @@ contract VerusProof is VerusStorage  {
         // The last branch element encodes the total element count, preventing the prover
         // from extending the tree to a larger size than was actually committed.
         require(
-            _import.partialtransactionproof.version >= VERSION_TXHASH_CAP &&
-            _import.partialtransactionproof.version <= VERSION_TXHASH_DOUBLE_CAP,
-            "Only capped proofs accepted"
-        );
-        require(
             _decodeCappedSize(b0.branch[b0.branch.length - 1]) == elHashSize,
             "Capped: size hash mismatch"
         );
@@ -632,13 +641,13 @@ contract VerusProof is VerusStorage  {
 
             // Capped proof anti-spoofing for subsequent components: the last branch element
             // must equal elHashSize (same as the check already done on component[0]).
-            // Since version >= VERSION_TXHASH_CAP is required for the whole proof, every
+            // Since a capped version is required for the whole proof, every
             // component's branch must have been generated against the same committed tree size.
             // An attacker cannot forge this: the last element participates in the hash chain
             // verified by proveComponents, so a wrong value produces a wrong txRoot.
             require(
                 _decodeCappedSize(comp.elProof[0].proofSequence.branch[comp.elProof[0].proofSequence.branch.length - 1]) == elHashSize,
-                "Capped: component size hash mismatch"
+                "Component size hash mismatch"
             );
 
             uint8 elType = comp.elType;
@@ -681,7 +690,7 @@ contract VerusProof is VerusStorage  {
     }
 
     // roll through each proveComponents
-    function proveComponents(VerusObjects.CReserveTransferImport memory _import) public view returns(bytes32 txRoot){
+    function proveComponents(VerusObjects.CReserveTransferImport memory _import) private view returns(bytes32 txRoot){
      
         bytes32 hashInProgress;
         bytes32 testHash;
@@ -738,13 +747,11 @@ contract VerusProof is VerusStorage  {
             bytes32 txRoot = proveComponents(_import);
             if(txRoot == bytes32(0)) revert();
 
-            require(_import.partialtransactionproof.txproof.length == NUM_TX_PROOFS);
+            VerusBlockProof.validate(_import.partialtransactionproof);
 
-            if (_import.partialtransactionproof.version >= VERSION_TXHASH_DOUBLE_CAP) {
-                // Block MMR leaf is the capped tx root hashed again on its own (32 byte input),
-                // which can never be produced by a 64 byte node step.
-                txRoot = abi.encodePacked(txRoot).createHash();
-            } 
+            // Block MMR leaf is the capped tx root hashed again on its own (32 byte input),
+            // which can never be produced by a 64 byte node step.
+            txRoot = abi.encodePacked(txRoot).createHash();
 
             bytes32 retStateRoot = checkProof(txRoot, _import.partialtransactionproof.txproof);
             if (retStateRoot == bytes32(0) || retStateRoot != getLastConfirmedVRSCStateRoot()) {

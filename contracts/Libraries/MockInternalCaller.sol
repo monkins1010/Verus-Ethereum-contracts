@@ -57,9 +57,9 @@ contract MockInternalCaller is VerusStorage {
         _tryBoth("executePendingImport", uint(VerusConstants.ContractType.Imports),
             abi.encodeWithSignature("executePendingImport(bytes32)", bytes32(uint256(3))));
         _tryBoth("payOutImport", uint(VerusConstants.ContractType.Imports),
-            abi.encodeWithSignature("payOutImport(address,address,uint64)", someAddress, VETH, uint64(0)));
+            abi.encodeWithSignature("payOutImport(address,address,uint64)", someAddress, VETH, uint64(1)));
         _tryBoth("payRefundOnETH", uint(VerusConstants.ContractType.Imports),
-            abi.encodeWithSignature("payRefundOnETH(address,address,uint64)", someAddress, VETH, uint64(0)));
+            abi.encodeWithSignature("payRefundOnETH(address,address,uint64)", someAddress, VETH, uint64(1)));
         _tryBoth("sendCurrencyToETHAddress", uint(VerusConstants.ContractType.ExportManager),
             abi.encodeWithSignature("sendCurrencyToETHAddress(address,address,uint256,uint32,uint256)", someAddress, someAddress, uint256(0), uint32(0), uint256(0)));
     }

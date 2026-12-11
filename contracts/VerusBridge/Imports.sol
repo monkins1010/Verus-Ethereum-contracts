@@ -272,6 +272,10 @@ contract Imports is VerusStorage {
 
         VerusObjects.mappedToken memory tempToken = verusToERC20mapping[currency];
 
+        // an NFT transfer carries exactly one satoshi (daemon rule); nothing else may be paid at zero
+        if (sendAmount == 0 ||
+            (tempToken.flags & VerusConstants.MAPPING_ERC721_NFT_DEFINITION != 0 && sendAmount != 1)) return SEND_FAILED;
+
         if (currency == VETH) {
             (bool success, ) = destination.call{value: sendAmount * VerusConstants.SATS_TO_WEI_STD, gas: ethGas}("");
             result = success ? SEND_SUCCESS_ETH : SEND_FAILED;

@@ -26,6 +26,8 @@ const MockSetStorageGlobal = artifacts.require('MockSetStorageGlobal');
 const MockReentrantToken = artifacts.require('MockReentrantToken');
 const MockMapToken       = artifacts.require('MockMapToken');
 const MockSetClaimableFee = artifacts.require('MockSetClaimableFee');
+const MockERC721         = artifacts.require('MockERC721');
+const MockMapNft         = artifacts.require('MockMapNft');
 const pendingImportsAbi  = artifacts.require('PendingImports').abi;
 
 const abi = web3.eth.abi;
@@ -733,6 +735,91 @@ contract('Audit eaa9a0d1 fixes', async (accounts) => {
             assert.isTrue(credited.gtn(600000), 'ID proposer credited above the payout threshold');
             await send(web3Delegator.methods.sendfees(claimKey(idProposer), '0x' + '00'.repeat(32)), USER);
             assert.equal((await claimable(claimKey(idProposer))).toString(), '0', 'fees exported');
+        });
+    });
+
+    // ------------------------------------------------------------------------------------------------
+    // Release-readiness review, finding H3
+    describe('Review H3: an Ethereum-owned ERC721 is paid only for amount 1, from its own mapping', () => {
+        isolate();
+        const ETH_OWNED_721 = 1 | 128;
+        const NFT_A = '0x' + '7a'.repeat(20);   // the mapping the NFT was deposited under (ledger 1)
+        const NFT_B = '0x' + '7b'.repeat(20);   // an older duplicate mapping of the same contract and token id (ledger 0)
+        const TOKEN_ID = 7;
+        let nft;
+
+        const currencyI = (hex) => toBase58Check(Buffer.from(hex.slice(2), 'hex'), 102);
+        const install = async (mock) => {
+            const original = await delegator.contracts(SPARE_SLOT);
+            await delegator.replacecontract(mock.address, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+            await delegator.replacecontract(original, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+        };
+        const nftPayout = (hex, amount) => payout({ currencyI: currencyI(hex), amount, to: PAYEE, aux: [[DEST_PKH, PKH_A]] });
+
+        before(async () => {
+            nft = await MockERC721.new();
+            await nft.mint(delegator.address, TOKEN_ID);
+            await install(await MockMapNft.new(NFT_A, nft.address, ETH_OWNED_721, TOKEN_ID, 1));
+            await install(await MockMapNft.new(NFT_B, nft.address, ETH_OWNED_721, TOKEN_ID, 0));
+        });
+
+        it('amount 0, amount 2, and amount 1 through the duplicate mapping all leave the NFT with the bridge', async () => {
+            const txid = await submitImport([
+                nftPayout(NFT_A, 0),
+                nftPayout(NFT_B, 0),
+                nftPayout(NFT_B, 1),
+                nftPayout(NFT_A, 2),
+            ]);
+            await release(txid);
+            assert.equal(await nft.ownerOf(TOKEN_ID), delegator.address, 'NFT still held');
+            assert.equal((await tokenIndex(NFT_A)).toString(), '1', 'deposit ledger untouched');
+            assert.equal((await tokenIndex(NFT_B)).toString(), '0');
+        });
+
+        it('control: amount 1 through the deposit mapping pays the NFT and clears its ledger', async () => {
+            const txid = await submitImport([nftPayout(NFT_A, 1)]);
+            await release(txid);
+            assert.equal(await nft.ownerOf(TOKEN_ID), PAYEE);
+            assert.equal((await tokenIndex(NFT_A)).toString(), '0');
+        });
+    });
+
+    describe('Review H3: an Ethereum-owned NFT is deposited only with amount 1, so each mapping holds at most one', () => {
+        isolate();
+        const NFT_C = '0x' + '7c'.repeat(20);
+        const NFT_D = '0x' + '7d'.repeat(20);   // a duplicate mapping of the same contract and token id
+        const TOKEN_ID = 8;
+        let nft;
+
+        const depositNft = (hex, amount) => send(web3Delegator.methods.sendTransfer({
+            version: 1, currencyvalue: { currency: hex, amount }, flags: 1, feecurrencyid: VRSC, fees: VRSC_FEE_SATS,
+            destination: { destinationtype: DEST_PKH, destinationaddress: PKH_A }, destcurrencyid: VRSC,
+            destsystemid: ZERO, secondreserveid: ZERO,
+        }), USER, TX_FEE_WEI);
+
+        before(async () => {
+            nft = await MockERC721.new();
+            await nft.mint(USER, TOKEN_ID);
+            await nft.approve(delegator.address, TOKEN_ID, { from: USER });
+            for (const hex of [NFT_C, NFT_D]) {
+                const mock = await MockMapNft.new(hex, nft.address, 1 | 128, TOKEN_ID, 0);
+                const original = await delegator.contracts(SPARE_SLOT);
+                await delegator.replacecontract(mock.address, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+                await delegator.replacecontract(original, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+            }
+        });
+
+        it('amount 0 and amount 2 are refused', async () => {
+            await expectRevert(depositNft(NFT_C, 0), 'amount 0');
+            await expectRevert(depositNft(NFT_C, 2), 'amount 2');
+            assert.equal(await nft.ownerOf(TOKEN_ID), USER);
+        });
+
+        it('control: amount 1 is taken and credits only the mapping it was sent as', async () => {
+            await depositNft(NFT_C, 1);
+            assert.equal(await nft.ownerOf(TOKEN_ID), delegator.address);
+            assert.equal((await tokenIndex(NFT_C)).toString(), '1');
+            assert.equal((await tokenIndex(NFT_D)).toString(), '0', 'the duplicate mapping gains nothing');
         });
     });
 });
