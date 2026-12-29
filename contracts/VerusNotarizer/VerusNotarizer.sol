@@ -12,6 +12,7 @@ import "../VerusBridge/CreateExports.sol";
 import "../VerusBridge/UpgradeManager.sol";
 import "../Storage/StorageMaster.sol";
 import "../VerusBridge/SubmitImports.sol";
+import "../Libraries/VersionedKey.sol";
 
 contract VerusNotarizer is VerusStorage {
 
@@ -457,12 +458,12 @@ contract VerusNotarizer is VerusStorage {
             claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL] += feeShare;
             uint176 proposer = uint176(proposerAndHeight);
             uint16 proposerTypeAndLength = uint16(proposer >> VerusConstants.UINT160_BITS_SIZE);
-            bytes32 proposerKey = VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL;
             if ((proposerTypeAndLength == ((uint16(VerusConstants.DEST_PKH) << 8) | 20) ||
                  proposerTypeAndLength == ((uint16(VerusConstants.DEST_ID) << 8) | 20)) && uint160(proposer) != 0) {
-                proposerKey = bytes32(uint256(proposer));
+                setClaimedFees(bytes32(uint256(proposer)), (feeShare + remainder));
+            } else {
+                claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL] += feeShare + remainder;
             }
-            setClaimedFees(proposerKey, (feeShare + remainder));
         }
 
         if (proofHeightOptions == 0) {
@@ -501,7 +502,7 @@ contract VerusNotarizer is VerusStorage {
 
     function setClaimedFees(bytes32 _address, uint256 fees) private
     {
-        claimableFees[_address] += fees;
+        VersionedKey.credit(claimableFees, _address, fees);
     }
 
     function serializeUint32(uint32 number) public pure returns(uint32){

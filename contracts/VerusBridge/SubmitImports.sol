@@ -10,6 +10,7 @@ import "./Token.sol";
 import "../Storage/StorageMaster.sol";
 import "./CreateExports.sol";
 import "../Libraries/InternalCall.sol";
+import "../Libraries/VersionedKey.sol";
 
 
 contract SubmitImports is VerusStorage {
@@ -402,7 +403,8 @@ contract SubmitImports is VerusStorage {
         bytes32 refundAddressFormatted;
         VerusObjects.CReserveTransfer memory LPtransfer;
         bool success;
-        refundAddressFormatted = bytes32(uint256(verusAddress) | uint256(TYPE_REFUND) << TYPE_REFUND_BYTES32_LOCATION);
+        // Refunds written off are under the key without a version, which is not read (see VersionedKey).
+        refundAddressFormatted = VersionedKey.current(bytes32(uint256(verusAddress) | uint256(TYPE_REFUND) << TYPE_REFUND_BYTES32_LOCATION));
 
         refundAmount = refunds[refundAddressFormatted][currency];
         require (bridgeConverterActive && refundAmount > 0 && verusAddress != uint176(0));
@@ -477,10 +479,11 @@ contract SubmitImports is VerusStorage {
         claimant = uint160(ripemd160(abi.encodePacked(sha256(abi.encodePacked(leadingByte, publicKeyX)))));
         claimant |= (uint256(0x0214) << VerusConstants.UINT160_BITS_SIZE);  // is Claimient type R address and 20 bytes.
 
-        if ((claimableFees[bytes32(claimant)] > VerusConstants.verusvETHTransactionFee) 
+        claimant |= VersionedKey.VERSION;
+        feeShare = uint64(claimableFees[bytes32(claimant)]);
+        if (feeShare > VerusConstants.verusvETHTransactionFee
                 && msg.sender == address(uint160(uint256(keccak256(abi.encodePacked(publicKeyX, publicKeyY))))))
         {
-            feeShare = uint64(claimableFees[bytes32(claimant)]);
             claimableFees[bytes32(claimant)] = 0;
             (bool success, ) = payable(msg.sender).call{value: feeShare * VerusConstants.SATS_TO_WEI_STD }("");
             require(success);
@@ -490,24 +493,22 @@ contract SubmitImports is VerusStorage {
             return;
         }
 
-        if ((claimableFees[publicKeyX] > (VerusConstants.verusvETHTransactionFee << 1))) {
-            // check that the public key is a DEST_ID
-            require(publicKeyX[10]  == 0x04);
+        // Reverts when there is nothing to pay, which includes fees written off (see VersionedKey).
+        bytes32 idKey = VersionedKey.current(publicKeyX);
+        feeShare = uint64(claimableFees[idKey]);
+        require(feeShare > (VerusConstants.verusvETHTransactionFee << 1));
+        // Must be a DEST_ID key: type byte 4, with nothing above it.
+        require(uint256(publicKeyX) >> TYPE_BYTE_LOCATION_IN_UINT176 == VerusConstants.DEST_ID);
 
-            //require publicKeyX[0..9] are all empty.            
-            require(uint256(publicKeyX) >> 176 == 0);
-    
-            require(claimableFees[publicKeyX] > VerusConstants.verusvETHTransactionFee);
-            feeShare = uint64(claimableFees[publicKeyX]) - VerusConstants.verusvETHTransactionFee;
-            claimableFees[publicKeyX] = 0;
-            VerusObjects.CReserveTransfer memory LPtransfer;
-            LPtransfer = buildReserveTransfer(feeShare, uint176(uint256(publicKeyX)), VETH, VerusConstants.verusvETHTransactionFee, VETH);
-            uint256 previousFlow = InternalCall.enter(claimableFees, InternalCall.SEND_FEES);
-            (bool success, ) = contracts[uint(VerusConstants.ContractType.CreateExport)]
-                                .delegatecall(abi.encodeWithSelector(CreateExports.externalCreateExportCallPayable.selector, abi.encode(LPtransfer, false)));
-            require(success);
-            InternalCall.exit(claimableFees, previousFlow);
-        }
+        feeShare -= VerusConstants.verusvETHTransactionFee;
+        claimableFees[idKey] = 0;
+        VerusObjects.CReserveTransfer memory LPtransfer;
+        LPtransfer = buildReserveTransfer(feeShare, uint176(uint256(publicKeyX)), VETH, VerusConstants.verusvETHTransactionFee, VETH);
+        uint256 previousFlow = InternalCall.enter(claimableFees, InternalCall.SEND_FEES);
+        (bool sent, ) = contracts[uint(VerusConstants.ContractType.CreateExport)]
+                            .delegatecall(abi.encodeWithSelector(CreateExports.externalCreateExportCallPayable.selector, abi.encode(LPtransfer, false)));
+        require(sent);
+        InternalCall.exit(claimableFees, previousFlow);
     
     }
 }

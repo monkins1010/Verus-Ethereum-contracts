@@ -17,6 +17,7 @@ import "../Storage/StorageMaster.sol";
 import "./VerusCrossChainExport.sol";
 import {VerusSerializer} from "./VerusSerializer.sol";
 import "../Libraries/InternalCall.sol";
+import "../Libraries/VersionedKey.sol";
 
 interface IVerusToken {
     function supply() external view returns (uint256);
@@ -440,7 +441,7 @@ contract Imports is VerusStorage {
     }
 
     function setClaimedFees(bytes32 _address, uint256 fees) private {
-        claimableFees[_address] += fees;
+        VersionedKey.credit(claimableFees, _address, fees);
     }
 
     /// @dev Credits an exporter only when it is a 20-byte R-address or i-address, the only keys sendfees pays out.
@@ -488,7 +489,8 @@ contract Imports is VerusStorage {
             if (outstanding > verusToERC20mapping[currency].tokenIndex) return false;
             claimableFees[backingKey] = outstanding;
         }
-        refunds[bytes32(uint256(verusAddress) | uint256(TYPE_REFUND) << TYPE_REFUND_BYTES32_LOCATION)][currency] += amount;
+        bytes32 refundKey = bytes32(uint256(verusAddress) | uint256(TYPE_REFUND) << TYPE_REFUND_BYTES32_LOCATION);
+        VersionedKey.credit(refunds, refundKey, currency, amount);
         return true;
     }
 }

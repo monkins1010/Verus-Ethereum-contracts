@@ -91,6 +91,7 @@ contract UpgradeManager is VerusStorage {
     event CustodyLedgerSet(address indexed currency, uint256 previous, uint256 current);
     event DaiHoldingsSet(uint256 previousWei, uint256 currentWei);
     event DaiRecovered(address indexed recipient, uint256 amountWei);
+    event NotaryFeesWrittenOff(uint256 amount);
     event LastImportRestored();
 
     /// @param expectedSlots The addresses slots 0-9 must hold when initialize() runs, in slot order, or an empty
@@ -121,8 +122,8 @@ contract UpgradeManager is VerusStorage {
     ///           2. pushes both addresses, registers all VDXF route keys, and records the slot-index keys;
     ///           3. rebuilds the halt flags from halt state the new contracts understand (review M2);
     ///           4. on Ethereum mainnet, sets the custody ledgers to the post-clean-up amounts (review H2),
-    ///              sends the DAI in the DSR above the DAI owed to Verus to VERUS_RECOVERY_WALLET, and points
-    ///              the last-import record back at the last real export imported (import halt finding 2).
+    ///              sends the DAI in the DSR above the DAI owed to Verus to VERUS_RECOVERY_WALLET, zeroes the
+    ///              notary fee pool, and points the last-import record back at the last real export imported (import halt finding 2).
     ///         When contracts.length == 12: pushes only Imports (slot 12).
     ///         When contracts.length >= 13: no-op — upgrade loop handles replacements.
     function initialize() external {
@@ -212,6 +213,16 @@ contract UpgradeManager is VerusStorage {
         _setCustodyLedger(SCRVUSD_IADDRESS, SCRVUSD_LEDGER);
 
         _recoverSurplusDai();
+        _writeOffNotaryFees();
+    }
+
+    /// @dev Zeroes the notary fee pool, and the entry at key zero that claimfees() adds to it: no funds back them. Fees
+    ///      owed to addresses are written off by their storage key instead (see VersionedKey).
+    function _writeOffNotaryFees() private {
+        emit NotaryFeesWrittenOff(
+            claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL] + claimableFees[bytes32(0)]);
+        delete claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL];
+        delete claimableFees[bytes32(0)];
     }
 
     /// @dev Leaves in the DSR the DAI owed to Verus, DAI_LEDGER plus the ledger of any other currency mapped to DAI

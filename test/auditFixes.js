@@ -27,6 +27,7 @@ const MockReentrantToken = artifacts.require('MockReentrantToken');
 const MockMapToken       = artifacts.require('MockMapToken');
 const MockSetClaimableFee = artifacts.require('MockSetClaimableFee');
 const MockERC721         = artifacts.require('MockERC721');
+const MockSetRefund      = artifacts.require('MockSetRefund');
 const MockPot            = artifacts.require('MockPot');
 const MockDaiCustody     = artifacts.require('MockDaiCustody');
 const MockLivePot        = artifacts.require('MockLivePot');
@@ -77,9 +78,13 @@ const rpc = (method, params = []) =>
 
 // 22-byte destination key: type(1) | length 20 (1) | address(20)
 const destKey = (type, address) => '0x' + type.toString(16).padStart(2, '0') + '14' + address.slice(2).toLowerCase();
-// refunds[] mapping key for a destination key: TYPE_REFUND (1) << 244 | key
-const refundKey = (key176) => '0x001' + '0'.repeat(61 - (key176.length - 2)) + key176.slice(2);
+// refunds[] mapping key for a destination key: version (1) << 248 | TYPE_REFUND (1) << 244 | key (VersionedKey)
+const refundKey = (key176) => '0x011' + '0'.repeat(61 - (key176.length - 2)) + key176.slice(2);
 const claimKey = (key176) => '0x' + '0'.repeat(64 - (key176.length - 2)) + key176.slice(2);
+// claimableFees[] mapping key for the fees of a destination key: version (1) << 248 | key
+const feeKey = (key176) => '0x01' + claimKey(key176).slice(4);
+// Where the contracts before versions stored the same refund
+const oldRefundKey = (key176) => '0x00' + refundKey(key176).slice(4);
 
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest();
 const sha256d = (b) => sha256(sha256(b));
@@ -525,11 +530,11 @@ contract('Audit eaa9a0d1 fixes', async (accounts) => {
             const shProposer = destKey(DEST_SH, '0x' + 'f6'.repeat(20));
             let txid = await submitImport([payout({ amount: COIN, to: PAYEE, fees: FEES })], { proposer: shProposer });
             await release(txid);
-            assert.equal((await claimable(claimKey(shProposer))).toString(), '0', 'P2SH proposer key not credited');
+            assert.equal((await claimable(feeKey(shProposer))).toString(), '0', 'P2SH proposer key not credited');
 
             txid = await submitImport([payout({ amount: COIN, to: PAYEE, fees: FEES })], { proposer: PKH_PROPOSER });
             await release(txid);
-            assert.isTrue((await claimable(claimKey(PKH_PROPOSER))).gtn(0), 'PKH proposer credited');
+            assert.isTrue((await claimable(feeKey(PKH_PROPOSER))).gtn(0), 'PKH proposer credited');
         });
 
         it('getProof credits a P2SH proposer\'s share to the pool, a PKH proposer\'s to the proposer', async () => {
@@ -537,13 +542,13 @@ contract('Audit eaa9a0d1 fixes', async (accounts) => {
             await submitImport([payout({ amount: COIN, to: PAYEE })], { proposer: shProposer });  // reseeds the record
             const poolBefore = await claimable(NOTARY_FEE_POOL);
             await send(web3Delegator.methods.getProof(0), USER, web3.utils.toWei('0.01'));
-            assert.equal((await claimable(claimKey(shProposer))).toString(), '0');
+            assert.equal((await claimable(feeKey(shProposer))).toString(), '0');
             assert.equal((await claimable(NOTARY_FEE_POOL)).sub(poolBefore).toString(), '1000000', 'both halves to the pool');
 
-            const before = await claimable(claimKey(PKH_PROPOSER));
+            const before = await claimable(feeKey(PKH_PROPOSER));
             await submitImport([payout({ amount: COIN, to: PAYEE })], { proposer: PKH_PROPOSER });
             await send(web3Delegator.methods.getProof(0), USER, web3.utils.toWei('0.01'));
-            assert.equal((await claimable(claimKey(PKH_PROPOSER))).sub(before).toString(), '500000');
+            assert.equal((await claimable(feeKey(PKH_PROPOSER))).sub(before).toString(), '500000');
         });
 
         it('a protocol-share recipient that refuses ETH does not revert the release', async () => {
@@ -735,10 +740,10 @@ contract('Audit eaa9a0d1 fixes', async (accounts) => {
             const idProposer = destKey(DEST_ID, '0x' + '7a'.repeat(20));
             const txid = await submitImport([payout({ amount: COIN, to: PAYEE, fees: 40000000 })], { proposer: idProposer, launched: true });
             await release(txid);
-            const credited = await claimable(claimKey(idProposer));
+            const credited = await claimable(feeKey(idProposer));
             assert.isTrue(credited.gtn(600000), 'ID proposer credited above the payout threshold');
             await send(web3Delegator.methods.sendfees(claimKey(idProposer), '0x' + '00'.repeat(32)), USER);
-            assert.equal((await claimable(claimKey(idProposer))).toString(), '0', 'fees exported');
+            assert.equal((await claimable(feeKey(idProposer))).toString(), '0', 'fees exported');
         });
     });
 
@@ -946,6 +951,140 @@ contract('Audit eaa9a0d1 fixes', async (accounts) => {
             const keptValue = kept.mul(chi).div(RAY);
             assert.isTrue(keptValue.gte(owed) && keptValue.sub(owed).ltn(3), 'keeps what is owed, to within rounding');
             assert.equal((await token.balanceOf(PAYEE2)).toString(), shares.sub(kept).mul(chi).div(RAY).toString());
+        });
+    });
+
+    // ------------------------------------------------------------------------------------------------
+    describe('Written-off balances: fees and refunds stored before versions cannot be claimed, new ones can', () => {
+        isolate();
+
+        const OLD = BN(COIN);                                    // 1 vETH, as the old contracts stored it
+        const RESERVES = '0x' + '0'.repeat(24) + '1b83ebe56d691b909cfb0dfc291e5a0edaafc64c';
+        const TYPE_ID_KEY = destKey(DEST_ID, '0x' + '6b'.repeat(20));
+        const ecdh = crypto.createECDH('secp256k1');
+        let account, x, y, rKey;                                 // an R-address claimant and its public key
+
+        const install = async (mock) => {
+            const original = await delegator.contracts(SPARE_SLOT);
+            await delegator.replacecontract(mock.address, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+            await delegator.replacecontract(original, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+        };
+        const newFee = (key) => claimable(feeKey(key));
+        const oldFee = (key) => claimable(claimKey(key));
+        const newRefund = (key, currency = VETH) => refund(key, currency);
+        const oldRefund = async (key, currency = VETH) => BN(await delegator.refunds(oldRefundKey(key), currency));
+        const seedFee = async (key) => install(await MockSetClaimableFee.new(claimKey(key), OLD.toString()));
+        const seedRefund = async (key, currency = VETH) => install(await MockSetRefund.new(oldRefundKey(key), currency, OLD.toString()));
+        const claimR = async () => {
+            const signed = await account.signTransaction({ to: delegator.address, gas: 3000000, gasPrice: '20000000000',
+                data: web3Delegator.methods.sendfees(x, y).encodeABI() });
+            return web3.eth.sendSignedTransaction(signed.rawTransaction);
+        };
+        const claimId = () => send(web3Delegator.methods.sendfees(claimKey(TYPE_ID_KEY), '0x' + '00'.repeat(32)), USER);
+        const claimRefund = (key, currency = VETH) => send(web3Delegator.methods.claimRefund(key, currency), USER);
+        // Releases an import that pays `proposer` a share of its fees, and returns nothing else to anyone here.
+        const earn = async (proposer) => release(await submitImport(
+            [payout({ amount: COIN, to: PAYEE, fees: 40000000 })], { proposer, launched: true }));
+        const failPayout = async (key, amount) => release(await submitImport(
+            [payout({ amount, to: rejecter.address, aux: [[parseInt(key.slice(2, 4), 16), '0x' + key.slice(6)]] })], { launched: true }));
+
+        before(async () => {
+            const secret = crypto.createHash('sha256').update('written-off fee claimant').digest();
+            ecdh.setPrivateKey(secret);
+            const pub = ecdh.getPublicKey();
+            x = '0x' + pub.slice(1, 33).toString('hex');
+            y = '0x' + pub.slice(33).toString('hex');
+            rKey = destKey(DEST_PKH, '0x' + crypto.createHash('ripemd160')
+                .update(sha256(ecdh.getPublicKey(null, 'compressed'))).digest('hex'));
+            account = web3.eth.accounts.privateKeyToAccount('0x' + secret.toString('hex'));
+            await web3.eth.sendTransaction({ from: OWNER, to: account.address, value: web3.utils.toWei('1'), gas: 21000 });
+            await submitImport([payout({ amount: 1, to: PAYEE })], { launched: true });
+            await install(await MockSetClaimableFee.new(RESERVES, BN(COIN).or(BN(COIN).shln(128)).toString()));
+        });
+
+        for (const [name, key, claim] of [['R-address', () => rKey, claimR], ['i-address', () => TYPE_ID_KEY, claimId]]) {
+            it(`${name} fees: old is refused, a new credit replaces it, later credits add, the claim pays only new fees`, async () => {
+                await seedFee(key());
+                await expectRevert(claim(), 'claim of written-off fees');
+                assert.equal((await oldFee(key())).toString(), OLD.toString(), 'nothing changed by the refused claim');
+
+                await earn(key());
+                const first = await newFee(key());
+                assert.equal((await oldFee(key())).toString(), '0', 'old storage deleted');
+                assert.isTrue(first.gtn(600000) && first.lt(OLD), 'only the new share: ' + first);
+
+                await earn(key());
+                const second = await newFee(key());
+                assert.isTrue(second.gt(first) && second.lt(OLD), 'added to, not replaced');
+
+                const ledger = await tokenIndex(VETH);
+                const held = BN(await web3.eth.getBalance(delegator.address));
+                await claim();
+                const paid = name === 'R-address' ? second : BN(0);     // an i-address is paid back on Verus
+                assert.equal(ledger.sub(await tokenIndex(VETH)).toString(), paid.toString());
+                assert.equal(held.sub(BN(await web3.eth.getBalance(delegator.address))).toString(), paid.mul(SATS_TO_WEI).toString());
+                assert.equal((await newFee(key())).toString(), '0');
+                await expectRevert(claim(), 'second claim');
+
+                await earn(key());
+                assert.isTrue((await newFee(key())).gtn(0), 'credits after a claim are claimable again');
+            });
+        }
+
+        it('getProof fees also replace a written-off balance, and leave the notary pool unversioned', async () => {
+            const proposer = destKey(DEST_PKH, '0x' + '6c'.repeat(20));
+            await seedFee(proposer);
+            await submitImport([payout({ amount: 1, to: PAYEE })], { proposer });
+            await send(web3Delegator.methods.getProof(0), USER, web3.utils.toWei('0.01'));
+            assert.equal((await newFee(proposer)).toString(), '500000');
+            assert.equal((await oldFee(proposer)).toString(), '0', 'old storage deleted');
+
+            await submitImport([payout({ amount: 1, to: PAYEE })], { proposer: destKey(DEST_SH, SH_S) });
+            const pool = await claimable(NOTARY_FEE_POOL);
+            await send(web3Delegator.methods.getProof(0), USER, web3.utils.toWei('0.01'));
+            assert.equal((await claimable(NOTARY_FEE_POOL)).sub(pool).toString(), '1000000');
+            assert.equal((await claimable(feeKey(NOTARY_FEE_POOL))).toString(), '0');
+        });
+
+        it('refund paid on Ethereum: old is refused, new ones replace it and add up, the claim pays only those', async () => {
+            const key = destKey(DEST_ETH, PAYEE2);
+            await seedRefund(key);
+            await expectRevert(claimRefund(key), 'claim of a written-off refund');
+            assert.equal((await oldRefund(key)).toString(), OLD.toString());
+
+            await failPayout(key, 3000000);
+            assert.equal((await newRefund(key)).toString(), '3000000', 'old amount not carried over');
+            assert.equal((await oldRefund(key)).toString(), '0', 'old storage deleted');
+            await failPayout(key, 2000000);
+            assert.equal((await newRefund(key)).toString(), '5000000', 'new amounts add up');
+
+            const before = BN(await web3.eth.getBalance(PAYEE2));
+            await claimRefund(key);
+            assert.equal(BN(await web3.eth.getBalance(PAYEE2)).sub(before).toString(), BN(5000000).mul(SATS_TO_WEI).toString());
+            assert.equal((await newRefund(key)).toString(), '0');
+            await expectRevert(claimRefund(key), 'second claim');
+        });
+
+        it('refund sent back to Verus: old is refused, the export carries only the new amount', async () => {
+            const key = destKey(DEST_PKH, '0x' + '6d'.repeat(20));
+            await seedRefund(key);
+            await expectRevert(claimRefund(key), 'claim of a written-off refund');
+            await failPayout(key, 50000000);
+            await claimRefund(key);
+            const sets = await web3Delegator.methods.getReadyExportsByRange('0', String(await web3.eth.getBlockNumber() + 1)).call();
+            const transfers = sets[sets.length - 1].transfers;
+            const last = transfers[transfers.length - 1];
+            assert.equal(BN(last.currencyvalue.amount).add(BN(last.fees)).toString(), '50000000');
+            assert.equal((await newRefund(key)).toString(), '0');
+        });
+
+        it('a new refund in one currency leaves a written-off refund in another unclaimable', async () => {
+            const key = destKey(DEST_ETH, PAYEE);
+            await seedRefund(key, VRSC);
+            await failPayout(key, 1000000);
+            assert.equal((await oldRefund(key, VRSC)).toString(), OLD.toString(), 'other currency untouched');
+            await expectRevert(claimRefund(key, VRSC), 'other currency is still written off');
+            await claimRefund(key);
         });
     });
 });
