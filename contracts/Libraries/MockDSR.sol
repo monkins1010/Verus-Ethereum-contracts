@@ -50,6 +50,11 @@ contract MockPot {
     /// @dev Returns current chi (always 1 RAY in the mock).
     // chi is already declared as a public state var, no extra function needed.
 
+    /// @dev Raises the accumulator, as accrued interest does on the real Pot.
+    function setChi(uint256 newChi) external {
+        chi = newChi;
+    }
+
     /// @dev No-op drip – real Pot accrues interest here.
     function drip() external view returns (uint256) {
         return chi;

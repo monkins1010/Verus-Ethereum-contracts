@@ -10,6 +10,7 @@ interface VatLike {
 
 interface PotLike {
     function vat() external view returns (address);
+    function pie(address) external view returns (uint256);
     function chi() external view returns (uint256);
     function rho() external view returns (uint256);
     function drip() external returns (uint256);

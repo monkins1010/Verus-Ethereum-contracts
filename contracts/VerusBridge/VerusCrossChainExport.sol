@@ -203,13 +203,14 @@ contract VerusCrossChainExport is VerusStorage {
 
     }
 
-    /// @notice DAI the DSR holds above what Verus can claim, in wei. The claim is the DAI custody ledger, the same
-    ///         bound payouts and refunds use, so DAI that is not owed to Verus is always found by burnFees.
-    ///         Reverts if the DSR holds less than the ledger.
-    function daiSurplus(address dai) external returns (uint256) {
+    /// @notice DAI the DSR holds above what Verus can claim, in wei. The claim is VDXF_SYSTEM_DAI_HOLDINGS: the
+    ///         custody ledgers of every currency mapped to the DAI ERC-20, which all share this DSR position. One
+    ///         currency's ledger is not enough: the deposits of any other would be taken for interest.
+    ///         Reverts if the DSR holds less than the claim.
+    function daiSurplus() external returns (uint256) {
         InternalCall.only(claimableFees, InternalCall.BURN_FEES);
         uint256 chi = (block.timestamp > PotLike(pot).rho()) ? PotLike(pot).drip() : PotLike(pot).chi();
-        return rmul(chi, claimableFees[VerusConstants.VDXFID_DAI_DSR_SUPPLY]) - verusToERC20mapping[dai].tokenIndex * VerusConstants.SATS_TO_WEI_STD;
+        return rmul(chi, claimableFees[VerusConstants.VDXFID_DAI_DSR_SUPPLY]) - claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS];
     }
 
     // wad is denominated in dai
@@ -232,10 +233,10 @@ contract VerusCrossChainExport is VerusStorage {
         claimableFees[VerusConstants.VDXFID_DAI_DSR_SUPPLY] = sub(claimableFees[VerusConstants.VDXFID_DAI_DSR_SUPPLY], pie);
         PotLike(pot).exit(pie);
         uint256 amt = rmul(chi, pie);
-        // amt is rounded up to whole DSR shares, so it can be a few wei above what the books hold: stop at zero
-        // rather than fail the payout.
+        // amt is rounded up to whole DSR shares, so it can be a few wei above wad. Debit wad, as the custody ledgers
+        // do, so holdings stays equal to their sum; stop at zero rather than fail the payout.
         uint256 holdings = claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS];
-        claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS] = holdings > amt ? holdings - amt : 0;
+        claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS] = holdings > wad ? holdings - wad : 0;
         JoinLike(daiJoin).exit(dst, amt);
     }
 }
