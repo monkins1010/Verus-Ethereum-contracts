@@ -8,6 +8,7 @@ import "../Storage/StorageMaster.sol";
 import "../Libraries/BridgeHalt.sol";
 import "./dsrinterface.sol";
 import "./LastImportRecovery.sol";
+import "./DaiCustody.sol";
 
 contract UpgradeManager is VerusStorage {
 
@@ -44,6 +45,7 @@ contract UpgradeManager is VerusStorage {
     // (run of 08.12.2026, heights 2549420-4354016). Currency i-addresses are from docs/i_addresses_as_hex.md.
     // Bridge.vETH (i3f7tSctFkiPpiedY8QR5Tep9p4qDVebDx, 0x0200EbbD...) is not set: it is Verus-owned and minted on
     // payout, so its tokenIndex is never read or debited.
+    // The DAI in the DSR above DAI_LEDGER is sent to VERUS_RECOVERY_WALLET (see _recoverSurplusDai).
     address constant TBTC_IADDRESS    = 0xf87F6d4412dAd7c4452e8293850Df5327f02C308; // iS8TfRPfVpKo5FVfSUzfHBQxo9KuzpnqLU
     address constant VETH_IADDRESS    = 0x454CB83913D688795E237837d30258d11ea7c752; // i9nwxtKuVYX4MSbeULLiK2ttVi6rUEhh4X
     address constant DAI_IADDRESS     = 0x8b72F1c2D326d376aDd46698E385Cf624f0CA1dA; // iGBs4DWztRNvNEJBt4mqHszLxfKTNHTkhM
@@ -65,6 +67,12 @@ contract UpgradeManager is VerusStorage {
     uint256 constant EURC_LEDGER      = 3147567412;     //      31.47567412 EURC
     uint256 constant SCRVUSD_LEDGER   = 9278437026;     //      92.78437026 scrvUSD
 
+    // Receives the DAI held in the DSR above what is owed to Verus when the mainnet upgrade runs.
+    address constant VERUS_RECOVERY_WALLET = 0xF9AB28cB7b72B518e6a351FbdaBe69362cBC1A74;
+    // Mainnet MakerDAO Pot and DaiJoin, as in migrations/setup.js.
+    address constant DAI_POT  = 0x197E90f9FAD81970bA7976f33CbD77088E5D7cf7;
+    address constant DAI_JOIN = 0x9759A6Ac90977b93B58547b4A71c78317f391A28;
+
     // VDXF route keys — must match the constants in PendingImports.sol
     bytes32 constant GET_PENDING_IMPORTS_VDXF_KEY         = keccak256("getPendingImports");
     bytes32 constant GET_PENDING_IMPORT_COUNT_VDXF_KEY    = keccak256("getPendingImportCount");
@@ -82,6 +90,7 @@ contract UpgradeManager is VerusStorage {
     event BridgeTemporarilyHalted();
     event CustodyLedgerSet(address indexed currency, uint256 previous, uint256 current);
     event DaiHoldingsSet(uint256 previousWei, uint256 currentWei);
+    event DaiRecovered(address indexed recipient, uint256 amountWei);
     event LastImportRestored();
 
     /// @param expectedSlots The addresses slots 0-9 must hold when initialize() runs, in slot order, or an empty
@@ -111,8 +120,9 @@ contract UpgradeManager is VerusStorage {
     ///              otherwise, which reverts the whole upgrade (review H1, L4);
     ///           2. pushes both addresses, registers all VDXF route keys, and records the slot-index keys;
     ///           3. rebuilds the halt flags from halt state the new contracts understand (review M2);
-    ///           4. on Ethereum mainnet, sets the custody ledgers to the post-clean-up amounts (review H2) and
-    ///              points the last-import record back at the last real export imported (import halt finding 2).
+    ///           4. on Ethereum mainnet, sets the custody ledgers to the post-clean-up amounts (review H2),
+    ///              sends the DAI in the DSR above the DAI owed to Verus to VERUS_RECOVERY_WALLET, and points
+    ///              the last-import record back at the last real export imported (import halt finding 2).
     ///         When contracts.length == 12: pushes only Imports (slot 12).
     ///         When contracts.length >= 13: no-op — upgrade loop handles replacements.
     function initialize() external {
@@ -195,19 +205,32 @@ contract UpgradeManager is VerusStorage {
         _setCustodyLedger(TBTC_IADDRESS,    TBTC_LEDGER);
         // Runs by delegatecall, so address(this) is the Delegator. Wei to 8-decimal units, rounded down.
         _setCustodyLedger(VETH_IADDRESS,    VETH_LEDGER + address(this).balance / VerusConstants.SATS_TO_WEI_STD);
-        _setCustodyLedger(DAI_IADDRESS,     DAI_LEDGER);
         _setCustodyLedger(MKR_IADDRESS,     MKR_LEDGER);
         _setCustodyLedger(VUSDC_IADDRESS,   VUSDC_LEDGER);
         _setCustodyLedger(VUSDT_IADDRESS,   VUSDT_LEDGER);
         _setCustodyLedger(EURC_IADDRESS,    EURC_LEDGER);
         _setCustodyLedger(SCRVUSD_IADDRESS, SCRVUSD_LEDGER);
 
-        // DAI is held in the DSR. VDXF_SYSTEM_DAI_HOLDINGS is the DAI owed to Verus in wei, and had drifted from the
-        // ledger (22,128.56 DAI against 0.01 before this upgrade). Bring it back in step with the new ledger. The DAI
-        // the DSR holds above it is then surplus, which the next burnFees sends to Bridge.vETH.
-        uint256 previousHoldings = claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS];
-        claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS] = DAI_LEDGER * VerusConstants.SATS_TO_WEI_STD;
-        emit DaiHoldingsSet(previousHoldings, DAI_LEDGER * VerusConstants.SATS_TO_WEI_STD);
+        _recoverSurplusDai();
+    }
+
+    /// @dev Leaves in the DSR the DAI owed to Verus, DAI_LEDGER plus the ledger of any other currency mapped to DAI
+    ///      (a claim on the same DSR position), and moves the rest, interest included, to VERUS_RECOVERY_WALLET. The
+    ///      DAI ledger, VDXF_SYSTEM_DAI_HOLDINGS (the DAI owed, in wei; it had drifted) and VDXFID_DAI_DSR_SUPPLY (the
+    ///      DSR shares) are set to what is left. If the DSR holds less than is owed, or the transfer fails, the whole
+    ///      upgrade reverts.
+    function _recoverSurplusDai() private {
+        _setCustodyLedger(DAI_IADDRESS, DAI_LEDGER);
+        uint256 holdings = (DAI_LEDGER + DaiCustody.aliasLedger(verusToERC20mapping, tokenList, DAI_IADDRESS))
+            * VerusConstants.SATS_TO_WEI_STD;
+
+        (uint256 amount, uint256 sharesKept) =
+            DaiCustody.withdrawAbove(DAI_POT, DAI_JOIN, VERUS_RECOVERY_WALLET, holdings);
+        emit DaiRecovered(VERUS_RECOVERY_WALLET, amount);
+
+        claimableFees[VerusConstants.VDXFID_DAI_DSR_SUPPLY] = sharesKept;
+        emit DaiHoldingsSet(claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS], holdings);
+        claimableFees[VerusConstants.VDXF_SYSTEM_DAI_HOLDINGS] = holdings;
     }
 
     function _setCustodyLedger(address currency, uint256 amount) private {

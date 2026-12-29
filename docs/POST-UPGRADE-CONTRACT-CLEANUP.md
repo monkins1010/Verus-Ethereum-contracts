@@ -1,6 +1,6 @@
 # Post-upgrade contract clean-up
 
-This note is for whoever changes a bridge contract after the upgrade from 11 to 13 contracts has run on Ethereum mainnet. That upgrade carried one-time set-up code: a package check, extending the contract list, rebuilding the halt flags, and setting the custody ledgers and DAI holdings. Once it has run, that code has no further use, and some of it would do harm if a contract carrying it were deployed again. This note lists what to remove, what must stay, and how to check the result.
+This note is for whoever changes a bridge contract after the upgrade from 11 to 13 contracts has run on Ethereum mainnet. That upgrade carried one-time set-up code: a package check, extending the contract list, rebuilding the halt flags, and setting the custody ledgers, and sending the DAI held in the DSR above what is owed to Verus to the recovery wallet. Once it has run, that code has no further use, and some of it would do harm if a contract carrying it were deployed again. This note lists what to remove, what must stay, and how to check the result.
 
 A "slot" below is a position in the Delegator's `contracts[]` array, numbered by `VerusConstants.ContractType`: 0 TokenManager to 10 UpgradeManager, 11 PendingImports, 12 Imports.
 
@@ -11,9 +11,10 @@ Confirm on mainnet that the upgrade ran. Read these from the Delegator `0x715185
 | Check | Expected |
 | --- | --- |
 | `contracts(11)` and `contracts(12)` | PendingImports and Imports addresses (the call reverts if the list is still 11 long) |
-| Events in the upgrade transaction | 8 × `CustodyLedgerSet`, 1 × `DaiHoldingsSet` |
+| Events in the upgrade transaction | 8 × `CustodyLedgerSet`, 1 × `DaiRecovered`, 1 × `DaiHoldingsSet` |
 | `verusToERC20mapping(<currency>).tokenIndex` | The values in `UpgradeManager.sol`; vETH is `VETH_LEDGER` plus the Delegator's ETH balance at the upgrade |
-| `claimableFees(VDXF_SYSTEM_DAI_HOLDINGS)` | `DAI_LEDGER × 10^10`, adjusted by any later DAI deposits, payouts and burns |
+| `claimableFees(VDXF_SYSTEM_DAI_HOLDINGS)` | (`DAI_LEDGER` + the `tokenIndex` of any other currency mapped to the DAI ERC-20) `× 10^10`, adjusted by any later DAI deposits, payouts and burns |
+| `pie(Delegator)` on the DSR Pot `0x197E90f9FAD81970bA7976f33CbD77088E5D7cf7` | Equal to `claimableFees(VDXFID_DAI_DSR_SUPPLY)`, and worth the DAI holdings above plus interest since the upgrade. The rest of the DAI went to `VERUS_RECOVERY_WALLET`, `0xF9AB28cB7b72B518e6a351FbdaBe69362cBC1A74` |
 
 Until all of these hold, leave the code as it is.
 
@@ -27,8 +28,8 @@ All of the following ran once, inside `initialize()` when `contracts.length == 1
 | Remove | Where | Notes |
 | --- | --- | --- |
 | Custody ledger constants | the `*_IADDRESS` and `*_LEDGER` constants and the comment block above them | The amounts are recorded in the upgrade's `CustodyLedgerSet` events and in this repository's history. |
-| `_setCustodyLedgers()` and `_setCustodyLedger()` | private functions | Includes the vETH line that adds `address(this).balance` and the DAI holdings sync. |
-| `event CustodyLedgerSet`, `event DaiHoldingsSet` | event declarations | Off-chain tools reading past logs need the ABI of the old build, not the current one. |
+| `_setCustodyLedgers()`, `_setCustodyLedger()` and `_recoverSurplusDai()`, with `VERUS_RECOVERY_WALLET`, `DAI_POT` and `DAI_JOIN` | private functions and constants | Includes the vETH line that adds `address(this).balance` and the transfer of surplus DSR DAI to the recovery wallet. `DaiCustody.sol`, `MockDaiCustody.sol` and their tests go with it. |
+| `event CustodyLedgerSet`, `event DaiHoldingsSet`, `event DaiRecovered` | event declarations | Off-chain tools reading past logs need the ABI of the old build, not the current one. |
 | The `block.chainid == ETHEREUM_MAINNET_CHAINID` call in `initialize()` | inside the `contracts.length == 11` branch | |
 | `_checkUpgradePackage()`, `EXPECTED_SLOTS_HASH`, `FIRST_EXTENSION_SLOTS`, `upgradeTargets()` | package check | They only guard the 11 → 13 step. See "If a future upgrade changes an interface" below. |
 | `ETHEREUM_MAINNET_CHAINID` | constant | Unused once the two items above are gone. |
@@ -47,9 +48,9 @@ Do not undo these when cleaning up. They correct how the contracts behave from n
 
 | Keep | Where | Why |
 | --- | --- | --- |
-| `daiSurplus(address dai)` | `VerusCrossChainExport.sol` (slot 3) | `burnFees` measures the DAI above the DAI custody ledger, so DAI not owed to Verus is always found. Measuring against `VDXF_SYSTEM_DAI_HOLDINGS`, as before, hid about 22,000 DAI. |
-| `daiSurplus` call in `burnFees` | `CreateExports.sol` (slot 5) | Same fix, caller side. Also freed bytes: CreateExports had 24 bytes spare and now has 85. |
-| The `holdings > amt ? holdings - amt : 0` subtraction in `exit()` | `VerusCrossChainExport.sol` | DSR withdrawals round up by a few wei. With holdings exactly equal to the ledger, the last DAI payouts would otherwise revert. |
+| `daiSurplus()` | `VerusCrossChainExport.sol` (slot 3) | `burnFees` measures the DAI above `VDXF_SYSTEM_DAI_HOLDINGS`, the sum of the ledgers of every currency mapped to the DAI ERC-20. Do not measure against the canonical DAI ledger alone: deposits under any other DAI currency would be burned as interest while still owed (EVM-20261226-MONKINS-DAI). The holdings figure had drifted by about 22,000 DAI before the upgrade, so this relies on the upgrade having reset it. |
+| `daiSurplus` call in `burnFees` | `CreateExports.sol` (slot 5) | Same fix, caller side. Also freed bytes: CreateExports had 24 bytes spare and now has 128. |
+| The `holdings > wad ? holdings - wad : 0` subtraction in `exit()` | `VerusCrossChainExport.sol` | DSR withdrawals round up by a few wei. Debiting the amount requested, as the ledgers do, keeps holdings equal to their sum. |
 | Ledger-based burnable amount | `Verusbridgekeeper/utilities/burndai.js` | Must match `burnFees`. |
 | The `PendingImports.initialize()` body | `PendingImports.sol` (slot 11) | It is not one-time code: each newly installed PendingImports lifts a permanent halt and repoints the notary vote routes. It runs once per deployed address, on its own. |
 | `function initialize() external {}` in every contract | all 13 contracts | The upgrade loop calls `initialize()` on every contract it installs and requires it to succeed. A contract without it reverts the whole upgrade. |
@@ -71,7 +72,7 @@ If a later release changes what one contract passes to another, especially among
 
 ## Check after cleaning up
 
-1. Compile, and confirm every contract is under 24,576 bytes. SubmitImports has 13 bytes spare and CreateExports 85.
+1. Compile, and confirm every contract is under 24,576 bytes. SubmitImports has 13 bytes spare and CreateExports 128.
 2. Confirm every contract still has `initialize()`, and that `initialize()` on a 13-slot Delegator changes no storage.
 3. Run `truffle test test/endpoints.js test/bridgeHalt.js test/auditFixes.js test/notarizationVote.js --network development --to 2`.
 4. Rehearse the upgrade on a mainnet fork, driven by the deployed UpgradeManager, as was done for this release: forge the votes in storage, call `Delegator.upgradeContracts`, and compare `contracts`, the ledgers, the halt flags and `VDXF_SYSTEM_DAI_HOLDINGS` before and after.

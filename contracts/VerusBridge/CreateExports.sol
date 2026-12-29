@@ -273,10 +273,10 @@ contract CreateExports is VerusStorage {
         bytes memory retData;
         address crossChainExportAddress = contracts[uint(VerusConstants.ContractType.VerusCrossChainExport)];
 
-        // 1. DAI the DSR holds above the DAI custody ledger, i.e. above what Verus can claim (18-decimal WEI).
-        //    VDXF_SYSTEM_DAI_HOLDINGS tracks the same claim in wei and is kept in step below and by exit().
+        // 1. DAI the DSR holds above VDXF_SYSTEM_DAI_HOLDINGS, i.e. above what Verus can claim through every
+        //    currency mapped to DAI (18-decimal WEI). Kept in step with their ledgers below and by join() and exit().
         (success, retData) = crossChainExportAddress.delegatecall(
-            abi.encodeWithSelector(VerusCrossChainExport.daiSurplus.selector, DAI)
+            abi.encodeWithSelector(VerusCrossChainExport.daiSurplus.selector)
         );
         require(success);
 

@@ -94,6 +94,6 @@ contract MockInternalCaller is VerusStorage {
         _tryBoth("exit", uint(VerusConstants.ContractType.VerusCrossChainExport),
             abi.encodeWithSignature("exit(address,uint256)", address(0x1234), uint256(0)));
         _tryBoth("daiSurplus", uint(VerusConstants.ContractType.VerusCrossChainExport),
-            abi.encodeWithSignature("daiSurplus(address)", address(0)));
+            abi.encodeWithSignature("daiSurplus()"));
     }
 }

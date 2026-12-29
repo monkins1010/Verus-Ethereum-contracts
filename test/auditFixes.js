@@ -27,6 +27,10 @@ const MockReentrantToken = artifacts.require('MockReentrantToken');
 const MockMapToken       = artifacts.require('MockMapToken');
 const MockSetClaimableFee = artifacts.require('MockSetClaimableFee');
 const MockERC721         = artifacts.require('MockERC721');
+const MockPot            = artifacts.require('MockPot');
+const MockDaiCustody     = artifacts.require('MockDaiCustody');
+const MockLivePot        = artifacts.require('MockLivePot');
+const MockLiveDaiJoin    = artifacts.require('MockLiveDaiJoin');
 const MockMapNft         = artifacts.require('MockMapNft');
 const pendingImportsAbi  = artifacts.require('PendingImports').abi;
 
@@ -820,6 +824,128 @@ contract('Audit eaa9a0d1 fixes', async (accounts) => {
             assert.equal(await nft.ownerOf(TOKEN_ID), delegator.address);
             assert.equal((await tokenIndex(NFT_C)).toString(), '1');
             assert.equal((await tokenIndex(NFT_D)).toString(), '0', 'the duplicate mapping gains nothing');
+        });
+    });
+
+    // ------------------------------------------------------------------------------------------------
+    // docs/evm-20261226-monkins-dai-alias.md: a second Verus currency mapped to the DAI ERC-20 shares the DSR position,
+    // so its deposits must not be taken for interest on canonical DAI.
+    describe('EVM-20261226: burnFees counts every currency mapped to DAI as owed to Verus', () => {
+        isolate();
+
+        const DAI = '0xCCe5d18f305474F1e0e0ec1C507D8c85e7315fdf';
+        const DAI_ALIAS = '0x' + '7d'.repeat(20);
+        const toI = (hex) => toBase58Check(Buffer.from(hex.slice(2), 'hex'), 102);
+        const HOLDINGS = '0x000000000000000000000000334711b41cf095c9d44d1a209f34bf3559ea7640';
+        const DSR_SUPPLY = '0x00000000000000000000000084206e821f7bb4c6f390299c1367600f608c28c8';
+        const RESERVES = '0x' + '0'.repeat(24) + '1b83ebe56d691b909cfb0dfc291e5a0edaafc64c';
+        const RAY = BN(10).pow(BN(27));
+        const dai = (n) => BN(n).mul(BN(COIN));     // 8-decimal Verus units
+        let pot;
+
+        const install = async (mock) => {
+            const original = await delegator.contracts(SPARE_SLOT);
+            await delegator.replacecontract(mock.address, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+            await delegator.replacecontract(original, SPARE_SLOT, { from: OWNER, gas: 6000000 });
+        };
+        const depositDai = (currency, amount) => send(web3Delegator.methods.sendTransfer({
+            version: 1, currencyvalue: { currency, amount: amount.toString() }, flags: 1, feecurrencyid: VRSC, fees: VRSC_FEE_SATS,
+            destination: { destinationtype: DEST_PKH, destinationaddress: PKH_A }, destcurrencyid: VRSC,
+            destsystemid: ZERO, secondreserveid: ZERO,
+        }), USER, TX_FEE_WEI);
+        const payDai = async (currency, amount) => release(await submitImport(
+            [payout({ currencyI: toI(currency), amount: amount.toString(), to: PAYEE })], { launched: true }));
+        const burnFees = () => send(web3Delegator.methods.burnFees('0x'), USER);
+        const dsrValue = async () => (await claimable(DSR_SUPPLY)).mul(BN(await pot.chi())).div(RAY);
+        const ledgersWei = async () => (await tokenIndex(DAI)).add(await tokenIndex(DAI_ALIAS)).mul(SATS_TO_WEI);
+
+        before(async () => {
+            pot = await MockPot.deployed();
+            const erc20 = (await delegator.verusToERC20mapping(DAI)).erc20ContractAddress;
+            const token = await Token.at(erc20);
+            const total = dai(13000).mul(SATS_TO_WEI).toString();
+            await token.transfer(USER, total, { from: OWNER });
+            await token.approve(delegator.address, total, { from: USER });
+            await install(await MockMapToken.new(DAI_ALIAS, erc20, 1 | 32));
+
+            await depositDai(DAI, dai(10000));
+            await depositDai(DAI_ALIAS, dai(3000));
+            await submitImport([payout({ amount: 1, to: PAYEE })], { launched: true });    // activates the converter
+            // vETH 1 : DAI 3000 : VRSC 1
+            await install(await MockSetClaimableFee.new(RESERVES,
+                BN(COIN).or(dai(3000).shln(64)).or(BN(COIN).shln(128)).toString()));
+        });
+
+        it('with no interest, burnFees is refused although 3,000 DAI sits under the alias', async () => {
+            assert.isTrue(await delegator.bridgeConverterActive());
+            assert.equal((await tokenIndex(DAI)).toString(), dai(10000).toString());
+            assert.equal((await tokenIndex(DAI_ALIAS)).toString(), dai(3000).toString());
+            assert.equal((await dsrValue()).toString(), (await ledgersWei()).toString(), 'no interest');
+            await expectRevert(burnFees(), 'burnFees without interest');
+            assert.equal((await tokenIndex(DAI)).toString(), dai(10000).toString(), 'canonical ledger unchanged');
+        });
+
+        it('with no interest, both currencies can be returned in full', async () => {
+            const snap = (await rpc('evm_snapshot')).result;
+            await payDai(DAI_ALIAS, dai(3000));
+            assert.equal((await dsrValue()).toString(), dai(10000).mul(SATS_TO_WEI).toString(), 'canonical DAI still backed');
+            await payDai(DAI, dai(10000));
+            assert.equal((await ledgersWei()).toString(), '0');
+            assert.equal((await claimable(HOLDINGS)).toString(), '0');
+            assert.equal((await dsrValue()).toString(), '0');
+            await rpc('evm_revert', [snap]);
+        });
+
+        it('control: real interest is burned, and only the interest', async () => {
+            await pot.setChi(RAY.muln(12).divn(10).toString());      // 13,000 DAI is now worth 15,600
+            await burnFees();
+            const credited = (await tokenIndex(DAI)).sub(dai(10000));
+            assert.isTrue(credited.gt(dai(2500)) && credited.lt(dai(2600)), '2,600 DAI less the reimbursement: ' + credited);
+            assert.equal((await tokenIndex(DAI_ALIAS)).toString(), dai(3000).toString());
+            assert.equal((await claimable(HOLDINGS)).toString(), (await ledgersWei()).toString(), 'holdings equals the ledgers');
+        });
+
+        it('payouts that round up to whole DSR shares keep holdings equal to the ledgers', async () => {
+            await pot.setChi(RAY.muln(17).divn(7).toString());
+            for (const [currency, amount] of [[DAI, 123456789], [DAI_ALIAS, 987654321], [DAI, 1]]) {
+                await payDai(currency, amount);
+                assert.equal((await claimable(HOLDINGS)).toString(), (await ledgersWei()).toString());
+            }
+        });
+
+        it('the upgrade counts the ledger of each other DAI currency once, and nothing else', async () => {
+            const mock = await MockDaiCustody.new();
+            const id = (byte) => '0x' + byte.repeat(20);
+            const erc20 = id('d0'), other = id('d1');
+            await mock.addToken(DAI, erc20, 1 | 32, 100);
+            assert.equal((await mock.aliasLedger(DAI)).toString(), '0', 'no alias');
+            await mock.addToken(id('01'), erc20, 1 | 32, 30);
+            await mock.addToken(id('02'), other, 1 | 32, 500);       // another ERC-20
+            await mock.addToken(id('03'), erc20, 2 | 32, 700);       // Verus-owned: minted, not held
+            await mock.addToken(id('04'), erc20, 1 | 32, 7);
+            await mock.addToken(id('01'), erc20, 1 | 32, 30);        // listed twice
+            await mock.addToken(DAI, erc20, 1 | 32, 100);
+            assert.equal((await mock.aliasLedger(DAI)).toString(), '37');
+        });
+
+        it('the upgrade leaves the DAI owed in the DSR and withdraws the rest, with interest up to that moment', async () => {
+            const mock = await MockDaiCustody.new();
+            const token = await Token.new('DAI', 'DAI');
+            const livePot = await MockLivePot.new();
+            const join = await MockLiveDaiJoin.new(livePot.address, token.address);
+            await token.mint(join.address, dai(100000).mul(SATS_TO_WEI).toString());
+            const shares = BN('20000000000000000000001');
+            const chi = RAY.muln(17).divn(14);
+            const owed = BN('66756988868').mul(SATS_TO_WEI);
+            await livePot.set(mock.address, shares.toString(), RAY.toString(), chi.toString());
+            const tooMuch = shares.mul(chi).div(RAY).addn(2).toString();
+            await expectRevert(mock.withdrawAbove(livePot.address, join.address, PAYEE2, tooMuch), 'DSR below the ledger');
+
+            await mock.withdrawAbove(livePot.address, join.address, PAYEE2, owed.toString());
+            const kept = BN(await livePot.pie(mock.address));
+            const keptValue = kept.mul(chi).div(RAY);
+            assert.isTrue(keptValue.gte(owed) && keptValue.sub(owed).ltn(3), 'keeps what is owed, to within rounding');
+            assert.equal((await token.balanceOf(PAYEE2)).toString(), shares.sub(kept).mul(chi).div(RAY).toString());
         });
     });
 });
