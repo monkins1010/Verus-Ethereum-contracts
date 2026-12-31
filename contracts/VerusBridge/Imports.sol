@@ -71,6 +71,9 @@ contract Imports is VerusStorage {
     /// A refund the custody ledger could not back was not recorded.
     event RefundNotBacked(uint176 indexed refundAddress, address indexed currency, uint256 amount);
 
+    /// The restitution token holds more ETH than its tokens outstanding: the exporter's third goes to exporters for good.
+    event RestitutionComplete();
+
     constructor(address vETH, address verus) {
         VETH        = vETH;
         VERUS       = verus;
@@ -388,7 +391,8 @@ contract Imports is VerusStorage {
         }
     }
 
-    /// @dev Distributes fees to the notary pool, proposer, and exporters/protocol.
+    /// @dev Distributes fees: the notary pool gets notaryFees and a third of processorsFees, the proposer a third, and the
+    ///      last third goes to the restitution token, or to the exporter once restitution is complete.
     function setClaimableFees(uint64 notaryFees, uint176[3] memory exporters, uint64 processorsFees) private {
 
         uint64 feeShare = processorsFees / 3;
@@ -404,40 +408,46 @@ contract Imports is VerusStorage {
                 assembly { proposer := and(mload(add(proposerBytes, FORKS_NOTARY_PROPOSER_POSITION)), sub(shl(176, 1), 1)) }
             }
 
-            uint64 exporterTotal = processorsFees - (feeShare << 1);
-            uint64 exporterHalf  = exporterTotal / 2;
-            uint64 protocolShare = exporterTotal - exporterHalf;
+            uint64 exporterShare = processorsFees - (feeShare << 1);
 
             // Same type filter as the exporters: a proposer key sendfees cannot pay goes to the notary pool.
             setExporterFees(proposer, feeShare);
-            setExporterFees(exporters[1], exporterHalf);
 
-            bool normalProtocolFeeRecipent = false;
-            if (block.timestamp >= DEPLOYED_AT + THREE_YEARS) {
-                (bool ok, bytes memory ret) = VerusConstants.VERUS_USAGE_CONTRACT.staticcall(
-                    abi.encodeWithSelector(IVerusToken.supply.selector)
-                );
-                if (ok && ret.length >= 32) {
-                    normalProtocolFeeRecipent = VerusConstants.VERUS_USAGE_CONTRACT.balance >= abi.decode(ret, (uint256));
-                }
-            }
-
-            if (normalProtocolFeeRecipent) {
-                setExporterFees(exporters[0], protocolShare);
-            } else if (protocolShare <= verusToERC20mapping[VETH].tokenIndex) {
+            if (_restitutionComplete()) {
+                // An export names one key sendfees can pay: its first aux destination, or the main one if it has no aux.
+                setExporterFees(_isPayableKey(exporters[1]) ? exporters[1] : exporters[0], exporterShare);
+            } else if (exporterShare <= verusToERC20mapping[VETH].tokenIndex) {
                 // Neither a refused send nor a share the vETH ledger does not cover reverts the release. A refused
                 // share is still held by the bridge, so it goes to the notary pool. An uncovered share is not
                 // credited to anyone.
                 // + the value-transfer (9,000) and cold-account (2,600) charges of the call, with margin.
                 require(gasleft() > PROTOCOL_SHARE_GAS + 15000 + (PROTOCOL_SHARE_GAS + 15000) / 32);
-                (bool success, ) = payable(VerusConstants.VERUS_USAGE_CONTRACT).call{value: protocolShare * VerusConstants.SATS_TO_WEI_STD, gas: PROTOCOL_SHARE_GAS}("");
+                (bool success, ) = payable(VerusConstants.VERUS_USAGE_CONTRACT).call{value: exporterShare * VerusConstants.SATS_TO_WEI_STD, gas: PROTOCOL_SHARE_GAS}("");
                 if (success) {
-                    verusToERC20mapping[VETH].tokenIndex -= protocolShare;
+                    verusToERC20mapping[VETH].tokenIndex -= exporterShare;
                 } else {
-                    claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL] += protocolShare;
+                    claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL] += exporterShare;
                 }
             }
         }
+    }
+
+    /// @dev Whether the exporter's third goes to the exporter instead of the restitution token. False for the first
+    ///      three years after this contract is deployed, then until the restitution token holds more ETH than it has
+    ///      tokens outstanding (both 18 decimals). From then on it is true for good, whatever the balance does later,
+    ///      and ExportManager stops sending the restitution share of the send fee as well.
+    function _restitutionComplete() private returns (bool) {
+        if (claimableFees[VerusConstants.RESTITUTION_COMPLETE_KEY] != 0) return true;
+        if (block.timestamp < DEPLOYED_AT + THREE_YEARS) return false;
+
+        (bool ok, bytes memory ret) = VerusConstants.VERUS_USAGE_CONTRACT.staticcall(
+            abi.encodeWithSelector(IVerusToken.supply.selector)
+        );
+        if (!ok || ret.length < 32 || VerusConstants.VERUS_USAGE_CONTRACT.balance <= abi.decode(ret, (uint256))) return false;
+
+        claimableFees[VerusConstants.RESTITUTION_COMPLETE_KEY] = 1;
+        emit RestitutionComplete();
+        return true;
     }
 
     function setClaimedFees(bytes32 _address, uint256 fees) private {
@@ -447,13 +457,18 @@ contract Imports is VerusStorage {
     /// @dev Credits an exporter only when it is a 20-byte R-address or i-address, the only keys sendfees pays out.
     ///      Any other shape could land on a system key in claimableFees (halt flags, reserves), so it goes to the notary pool.
     function setExporterFees(uint176 exporter, uint256 fees) private {
-        uint16 typeAndLength = uint16(exporter >> VerusConstants.UINT160_BITS_SIZE);
-        if ((typeAndLength == ((uint16(VerusConstants.DEST_PKH) << 8) | 20) || typeAndLength == ((uint16(VerusConstants.DEST_ID) << 8) | 20))
-                && uint160(exporter) != 0) {
+        if (_isPayableKey(exporter)) {
             setClaimedFees(bytes32(uint256(exporter)), fees);
         } else {
             claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL] += fees;
         }
+    }
+
+    /// @dev True for a 20-byte R-address or i-address key.
+    function _isPayableKey(uint176 key) private pure returns (bool) {
+        uint16 typeAndLength = uint16(key >> VerusConstants.UINT160_BITS_SIZE);
+        return (typeAndLength == ((uint16(VerusConstants.DEST_PKH) << 8) | 20) || typeAndLength == ((uint16(VerusConstants.DEST_ID) << 8) | 20))
+            && uint160(key) != 0;
     }
 
     /// @dev Stores failed-transfer refund amounts for later claim via SubmitImports.claimRefund.

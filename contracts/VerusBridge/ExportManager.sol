@@ -44,6 +44,7 @@ contract ExportManager is VerusStorage  {
     uint8 constant FEE_OFFSET = 20 + 20 + 20 + 8; // 3 x 20bytes address + 64bit uint // 3 x 20bytes address + 64bit uint
     // Aux dest can only be one vector, of one vector which is a CTransferDestiantion of an R address.
     uint8 constant AUX_DEST_LENGTH = 24;
+    uint256 constant RESTITUTION_SEND_GAS = 50000;
 
     function ERC20Registered(address _iaddress) private view returns (bool) {
 
@@ -51,6 +52,9 @@ contract ExportManager is VerusStorage  {
         
     }
 
+    /// @notice Validates a transfer and its payment, and sends the restitution share of the send fee.
+    /// @return fees What the transfer must carry to Verus as its fee, or 0 when it is refused. The caller must export
+    ///         this instead of transfer.fees, which still includes the share sent to restitution.
     function checkExport(VerusObjects.CReserveTransfer memory transfer) external payable returns (uint256 fees){
 
         InternalCall.only(claimableFees, InternalCall.SEND_TRANSFER);
@@ -166,7 +170,8 @@ contract ExportManager is VerusStorage  {
                 revert ("ETH fee sent < fees for token");
             } 
 
-            return uint64(transferFee);
+            // transfer.fees is at least the send fee here: transferFee covers it on top of the bounce back fee.
+            fees = transfer.fees - _sendRestitutionShare();
         }
         else 
         {
@@ -183,9 +188,22 @@ contract ExportManager is VerusStorage  {
             {
                 revert ("ETH Fee to low (token)");
             }
+            // Before launch the Verus side is paid in VRSC, and the ETH fee goes to the notary pool.
             claimableFees[VerusConstants.VDXF_SYSTEM_NOTARIZATION_NOTARYFEEPOOL]  += VerusConstants.verusvETHTransactionFee;
+            fees = transfer.fees;
         } 
-        return requiredFees;
+    }
+
+    /// @dev Sends SEND_FEE_RESTITUTION to the restitution token and returns the amount sent. Returns 0 once restitution
+    ///      is complete, or if the send fails: that share then goes to Verus with the rest of the fee, so a transfer
+    ///      never depends on the recipient. The caller has already counted msg.value in the vETH ledger.
+    function _sendRestitutionShare() private returns (uint64) {
+        if (claimableFees[VerusConstants.RESTITUTION_COMPLETE_KEY] != 0) return 0;
+        (bool success, ) = payable(VerusConstants.VERUS_USAGE_CONTRACT).call{
+            value: VerusConstants.SEND_FEE_RESTITUTION * VerusConstants.SATS_TO_WEI_STD, gas: RESTITUTION_SEND_GAS}("");
+        if (!success) return 0;
+        verusToERC20mapping[VETH].tokenIndex -= VerusConstants.SEND_FEE_RESTITUTION;
+        return VerusConstants.SEND_FEE_RESTITUTION;
     }
 
     function checkTransferFlags(VerusObjects.CReserveTransfer memory transfer) public view returns(bool) {

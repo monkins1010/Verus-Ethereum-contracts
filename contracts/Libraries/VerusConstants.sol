@@ -16,6 +16,11 @@ library VerusConstants {
     uint256 constant public upgradeFee = 1000000000000000; //0.001 ETH 18 decimals WEI  TODO: increase for MAINNET
     uint64 constant public verusTransactionFee = 2000000; //0.02 VRSC 8 decimals
     uint64 constant public verusvETHTransactionFee = 300000; //0.003 vETH 8 decimals
+    // Part of the 0.003 ETH send fee (transactionFee) of sendTransfer / sendTransferDirect that goes to
+    // VERUS_USAGE_CONTRACT, 8 decimals. The other 0.002 is exported to Verus as the transfer's fee. The exported fee must
+    // be reduced by exactly what is sent, as Verus mints what is exported, and must stay well above verusd's minimum
+    // import fee (0.01 VRSC, priced in vETH), as one transfer below it makes verusd refuse the whole import.
+    uint64 constant SEND_FEE_RESTITUTION = 100000; //0.001 vETH
     uint64 constant public verusvETHReturnFee = 1000000; //0.01 vETH 8 decimals
     uint64 constant public verusBridgeLaunchFeeShare = 500000000000;
     uint256 constant NOTARY_CLAIM_TX_GAS_COST = 310000; // gas required to run the notary fee claim function.
@@ -48,9 +53,14 @@ library VerusConstants {
     uint8 constant HALT_SUBMIT_IMPORTS = 2;  // bit 1: stops _createImports
     uint8 constant HALT_SEND_TRANSFERS = 4;  // bit 2: stops sendTransfer/sendTransferDirect
     uint176 constant VDXFID_VETH_BURN_ADDRESS = 0x0214B26820ee0C9b1276Aac834Cf457026a575dfCe84;
-    // Protocol fee recipient: half of the exporter's fee share is redirected here.
-    // NOTE: This is the Verus Usage Token Contract address.
+    // Restitution token contract. Receives SEND_FEE_RESTITUTION of each transfer sent, and the exporter's third of the
+    // import fees, until restitution is complete (see Imports._restitutionComplete).
+    // TODO before the mainnet deployment: set this to the new restitution token once it is deployed. It must accept plain
+    // ETH and have supply() (Token/UsageToken.sol), and test/feeSplit.js and test/auditFixes.js use the same address.
     address constant VERUS_USAGE_CONTRACT = address(0xA0f7DC4D7CDe9188818868d11Fa1cd8E34873e56);
+    // claimableFees key, set to 1 for good once restitution is complete. No ETH is sent to VERUS_USAGE_CONTRACT after that.
+    // Not a 22-byte destination, so no fee or system key can alias it.
+    bytes32 constant RESTITUTION_COMPLETE_KEY = keccak256("veth.restitution.complete");
     uint256 constant DAI_BURNBACK_THRESHOLD = 1000000000000000000000; //1000 DAI 18 decimals
     uint256 constant DAI_BURNBACK_TRANSACTION_GAS_AMOUNT = 594722;
     uint256 constant DAI_BURNBACK_MAX_FEE_THRESHOLD = 40000000000;   //400 DAI in verus 8 decimals

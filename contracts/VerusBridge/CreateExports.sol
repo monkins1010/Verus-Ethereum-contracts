@@ -79,12 +79,16 @@ contract CreateExports is VerusStorage {
         uint32 ethNftFlag;
         address verusExportManagerAddress = contracts[uint(VerusConstants.ContractType.ExportManager)];
 
+        // Counted before checkExport, which debits the share of the fee it sends out.
+        verusToERC20mapping[VETH].tokenIndex += msg.value / VerusConstants.SATS_TO_WEI_STD;
+
         (bool success, bytes memory returnData) = verusExportManagerAddress.delegatecall(abi.encodeWithSelector(ExportManager.checkExport.selector, transfer));
         require(success);
 
         fees = abi.decode(returnData, (uint256)); 
 
         require(fees != 0); 
+        transfer.fees = uint64(fees);   // the part of the fee that goes to Verus
 
         // ******* 2026-01-05 NOTE *******
         //bridgeConverterActive == true, so fees must always be paid by user.
@@ -153,8 +157,6 @@ contract CreateExports is VerusStorage {
 
             exportERC20Tokens(tokenAmount, token, (iaddressMapping.flags & VerusConstants.MAPPING_VERUS_OWNED) == VerusConstants.MAPPING_VERUS_OWNED);
         }
-
-        verusToERC20mapping[VETH].tokenIndex += msg.value / VerusConstants.SATS_TO_WEI_STD;
 
         _createExports(transfer, false);
 

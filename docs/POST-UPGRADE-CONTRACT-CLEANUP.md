@@ -49,9 +49,10 @@ Do not undo these when cleaning up. They correct how the contracts behave from n
 | Keep | Where | Why |
 | --- | --- | --- |
 | `daiSurplus()` | `VerusCrossChainExport.sol` (slot 3) | `burnFees` measures the DAI above `VDXF_SYSTEM_DAI_HOLDINGS`, the sum of the ledgers of every currency mapped to the DAI ERC-20. Do not measure against the canonical DAI ledger alone: deposits under any other DAI currency would be burned as interest while still owed (EVM-20261226-MONKINS-DAI). The holdings figure had drifted by about 22,000 DAI before the upgrade, so this relies on the upgrade having reset it. |
-| `daiSurplus` call in `burnFees` | `CreateExports.sol` (slot 5) | Same fix, caller side. Also freed bytes: CreateExports had 24 bytes spare and now has 128. |
+| `daiSurplus` call in `burnFees` | `CreateExports.sol` (slot 5) | Same fix, caller side. Also freed bytes: CreateExports had 24 bytes spare and now has 96. |
 | The `holdings > wad ? holdings - wad : 0` subtraction in `exit()` | `VerusCrossChainExport.sol` | DSR withdrawals round up by a few wei. Debiting the amount requested, as the ledgers do, keeps holdings equal to their sum. |
 | `VersionedKey` | `Imports.sol`, `VerusNotarizer.sol`, `SubmitImports.sol` (slots 12, 4, 8) | Fees and refunds owed to an address are stored under a key with version 1 in the top byte (`1 << 248 \| key`). Amounts stored before the upgrade are under the key without it. They are written off, as no funds back them: claims do not read that key, and the address's next credit deletes it. Without this, written-off amounts become claimable again. Off-chain readers of `claimableFees` and `refunds` must use the versioned key. `sendfees` and `claimRefund` still take the address without a version. System entries such as the notary fee pool are not versioned. |
+| `RESTITUTION_COMPLETE_KEY`, `_sendRestitutionShare()` and `_restitutionComplete()` | `ExportManager.sol`, `Imports.sol` (slots 7, 12) | Send 0.001 of the 0.003 ETH send fee (the other 0.002 is exported to Verus) and the exporter's third of the import fees to the restitution token. The three years count from the deployment of the installed `Imports` contract, so replacing `Imports` before the switch restarts them. The switch itself is stored and survives upgrades. |
 | Ledger-based burnable amount | `Verusbridgekeeper/utilities/burndai.js` | Must match `burnFees`. |
 | The `PendingImports.initialize()` body | `PendingImports.sol` (slot 11) | It is not one-time code: each newly installed PendingImports lifts a permanent halt and repoints the notary vote routes. It runs once per deployed address, on its own. |
 | `function initialize() external {}` in every contract | all 13 contracts | The upgrade loop calls `initialize()` on every contract it installs and requires it to succeed. A contract without it reverts the whole upgrade. |
@@ -73,7 +74,7 @@ If a later release changes what one contract passes to another, especially among
 
 ## Check after cleaning up
 
-1. Compile, and confirm every contract is under 24,576 bytes. SubmitImports has 18 bytes spare and CreateExports 128.
+1. Compile, and confirm every contract is under 24,576 bytes. SubmitImports has 33 bytes spare and CreateExports 96.
 2. Confirm every contract still has `initialize()`, and that `initialize()` on a 13-slot Delegator changes no storage.
 3. Run `truffle test test/endpoints.js test/bridgeHalt.js test/auditFixes.js test/notarizationVote.js --network development --to 2`.
 4. Rehearse the upgrade on a mainnet fork, driven by the deployed UpgradeManager, as was done for this release: forge the votes in storage, call `Delegator.upgradeContracts`, and compare `contracts`, the ledgers, the halt flags and `VDXF_SYSTEM_DAI_HOLDINGS` before and after.
